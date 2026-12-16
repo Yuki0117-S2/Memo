@@ -48,8 +48,8 @@ const emptyEngine=()=>({storage:{},session:{},work:null});
 function blank(){return {schema:'log-studio/v2',active:'dialogue',engines:{dialogue:emptyEngine(),document:emptyEngine()},recovery:[],legacy:null,fonts:[],fontSelections:{dialogue:'',document:''}};}
 function plain(v){return v&&typeof v==='object'&&!Array.isArray(v);}
 function clean(value,depth=0){if(depth>80)throw Error('백업 구조가 너무 깊습니다.');if(value===null||typeof value==='boolean'||typeof value==='string')return value;if(typeof value==='number'){if(!Number.isFinite(value))throw Error('잘못된 숫자');return value;}if(Array.isArray(value))return value.map(v=>clean(v,depth+1));if(plain(value)){const out={};for(const key of Object.keys(value)){if(['__proto__','constructor','prototype'].includes(key))continue;out[key]=clean(value[key],depth+1);}return out;}throw Error('지원하지 않는 백업 값');}
-function validateEngine(value,mode){const e=clean(value||emptyEngine());for(const key of ['storage','session']){if(!plain(e[key]))e[key]={};for(const [name,v] of Object.entries(e[key]))if(typeof v!=='string')throw Error(mode+' 저장 설정 형식 오류: '+name);}if(e.work!==null&&!plain(e.work))throw Error(mode+' 작업 형식 오류');if(e.work){if(mode==='dialogue'&&!Array.isArray(e.work.blocks))throw Error('대화 블록이 없습니다.');if(mode==='document'&&!Array.isArray(e.work.cards))throw Error('문서 카드가 없습니다.');}return e;}
-function normalize(raw){if(raw?.schema==='log-studio/v1')return migrate(raw);if(raw?.schema!=='log-studio/v2')throw Error('Log Studio 전체 백업 파일이 아닙니다.');const s=clean(raw);s.active=s.active==='document'?'document':'dialogue';s.engines={dialogue:validateEngine(s.engines?.dialogue,'dialogue'),document:validateEngine(s.engines?.document,'document')};if(!Array.isArray(s.recovery))s.recovery=[];s.fonts=validateFonts(s.fonts||[]);s.fontSelections=Object.fromEntries(['dialogue','document'].map(mode=>[mode,s.fonts.some(f=>f.id===s.fontSelections?.[mode])?s.fontSelections[mode]:'']));return s;}
+function validateEngine(value,mode){if(!plain(value)||!plain(value.storage))throw Error(mode+' 저장 설정 구조가 올바르지 않습니다.');if(value.session!==undefined&&!plain(value.session))throw Error(mode+' 세션 구조가 올바르지 않습니다.');const e=clean(value);for(const key of ['storage','session']){if(!plain(e[key]))e[key]={};for(const [name,v] of Object.entries(e[key]))if(typeof v!=='string')throw Error(mode+' 저장 설정 형식 오류: '+name);}if(e.work!==null&&!plain(e.work))throw Error(mode+' 작업 형식 오류');if(e.work){if(mode==='dialogue'&&!Array.isArray(e.work.blocks))throw Error('대화 블록이 없습니다.');if(mode==='document'&&!Array.isArray(e.work.cards))throw Error('문서 카드가 없습니다.');}return e;}
+function normalize(raw){if(raw?.schema==='log-studio/v1')return migrate(raw);if(raw?.schema!=='log-studio/v2')throw Error('Log Studio 전체 백업 파일이 아닙니다.');if(!plain(raw.engines)||!plain(raw.engines.dialogue)||!plain(raw.engines.document))throw Error('Log Studio 백업의 engines 구조가 올바르지 않습니다.');if(raw.active!==undefined&&!['dialogue','document'].includes(raw.active))throw Error('Log Studio 모드 오류');if(raw.fontSelections!==undefined&&!plain(raw.fontSelections))throw Error('Log Studio 글꼴 선택 오류');const s=clean(raw);s.active=s.active==='document'?'document':'dialogue';s.engines={dialogue:validateEngine(s.engines?.dialogue,'dialogue'),document:validateEngine(s.engines?.document,'document')};if(!Array.isArray(s.recovery))s.recovery=[];s.fonts=validateFonts(s.fonts||[]);s.fontSelections=Object.fromEntries(['dialogue','document'].map(mode=>[mode,s.fonts.some(f=>f.id===s.fontSelections?.[mode])?s.fontSelections[mode]:'']));return s;}
 const FONT_FILE_LIMIT=20*1024*1024,FONT_TOTAL_LIMIT=60*1024*1024;
 function fontFormat(bytes){const head=Array.from(bytes.slice(0,4));const tag=String.fromCharCode(...head);if(tag==='wOF2')return 'woff2';if(tag==='wOFF')return 'woff';if(tag==='OTTO')return 'opentype';if(head.join(',')==='0,1,0,0'||tag==='true')return 'truetype';throw Error('WOFF2·WOFF·TTF·OTF 폰트 파일을 선택하세요.');}
 function validateFonts(list){if(!Array.isArray(list)||list.length>30)throw Error('폰트는 최대 30개까지 보관할 수 있습니다.');let total=0;const ids=new Set();return list.map(f=>{if(!f||!/^font_[a-f0-9]{16,64}$/.test(f.id)||ids.has(f.id))throw Error('폰트 식별자가 올바르지 않습니다.');ids.add(f.id);const match=typeof f.data==='string'&&f.data.match(/^data:font\/(woff2|woff|ttf|otf);base64,([A-Za-z0-9+/]+={0,2})$/);if(!match||match[2].length%4)throw Error('폰트 데이터가 올바르지 않습니다.');const size=match[2].length/4*3-(match[2].endsWith('==')?2:match[2].endsWith('=')?1:0);total+=size;if(size>FONT_FILE_LIMIT||total>FONT_TOTAL_LIMIT)throw Error('폰트는 파일당 20MB, 전체 60MB까지 저장할 수 있습니다.');const format=fontFormat(Uint8Array.from(atob(match[2].slice(0,8)),c=>c.charCodeAt(0)));if(format!==f.format)throw Error('폰트 형식이 일치하지 않습니다.');return {id:f.id,name:String(f.name||'내 글꼴').slice(0,160),format,data:f.data,size};});}
@@ -69,7 +69,7 @@ function dialogueToDocument(engine,existing){
  const w=engine.work;if(!w)throw Error('복사할 대화가 없습니다.');const result=clone(existing||emptyEngine());const previous=result.work||{fields:{},style:{}};const p=w.preset||{},input=p.input||{};
  const fields={...previous.fields,logTitle:w.fields?.['log-title']||'',logSubtitle:w.fields?.['log-subtitle']||'',logTitleOn:true,logNumber:[input.aiModel,input.promptName,input.translation].filter(Boolean).join(' · '),charName:input.nameAi||'AI',userName:input.nameUser||'USER',subChar:input.nameAi||'AI',subUser:input.nameUser||'USER',profileCharName:input.nameAi||'AI',profileUserName:input.nameUser||'USER',profileCharDesc:input.botBio||'',profileUserDesc:input.personaBio||'',profileCharImage:input.botAvatar||'',profileUserImage:input.personaAvatar||'',extraChars:JSON.stringify((p.extraCharacters||[]).map(c=>({name:c.name,color:c.nameColor||'#8888CC'})))};
  let speaker='AI';const cards=w.blocks.map((b,i)=>{let comment=false;const lines=b.text.split('\n').map(line=>{const marker=line.trim();if(marker.startsWith('%%%')||marker.startsWith('```')){if((marker.match(/%%%|```/g)||[]).length<2)comment=!comment;return line.replace(/%%%|```/g,'');}if(comment)return line;const m=line.match(/^\s*(AI|USER|CHAR-\d\d):\s*(.*)$/);if(m){speaker=m[1];line=m[2];}const name=speaker==='AI'?'>>':speaker==='USER'?'<<':'['+((p.extraCharacters||[]).find(c=>c.id===speaker)?.name||speaker)+']';if(/^\s*이미지[:：]/.test(line)){const im=(w.images||[]).find(im=>im.name===line.replace(/^\s*이미지[:：]\s*/,''));if(im)return '[IMG '+im.data+']';}if(/^\s*- /.test(line))return line.replace(/^\s*- /,'');if(marker==='===')return '[HR3]';if(/^\s*\(\(/.test(line))return name+'"'+line.replace(/^\s*\(\(|\)\)\s*$/g,'')+'"';if(/^\s*!\s*/.test(line))return name+'**"'+line.replace(/^\s*!\s*/,'')+'"**';if(/^["'“‘]/.test(line.trim()))return name+line;return line;});const before=(w.images||[]).filter(im=>im.blockNumber===i+1&&im.position==='before').map(im=>'[IMG '+im.data+']'),after=(w.images||[]).filter(im=>im.blockNumber===i+1&&(!im.position||im.position==='after')).map(im=>'[IMG '+im.data+']');return {type:'card',body:[...before,...lines,...after].join('\n'),folded:!!p.blockFolding,foldTitle:b.title||'',visible:true};});
- const cover=(w.images||[]).find(im=>im.blockNumber===0);if(cover){fields.imgUrl=cover.data;fields.imgOn=true;}
+ const cover=(w.images||[]).find(im=>im.blockNumber===0);if(cover){fields.imgUrl=cover.data;fields.imgOn=true;}else{fields.imgUrl='';fields.imgOn=false;}
  result.work={...previous,fields,cards};return result;
 }
 function documentToDialogue(engine,existing){
@@ -119,8 +119,47 @@ function issue(text){$('#issue').hidden=!text;$('#issue').textContent=text;}
 function openModal(title,body){$('#modal-title').textContent=title;$('#modal-body').innerHTML=body;if(!$('#modal').open)$('#modal').showModal();}
 function openDB(name){return new Promise((resolve,reject)=>{const r=indexedDB.open(name,1);r.onupgradeneeded=()=>{if(!r.result.objectStoreNames.contains('data'))r.result.createObjectStore('data');};r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);r.onblocked=()=>reject(Error('다른 작업실 창에서 저장소를 사용 중입니다.'));});}
 function dbGet(connection,key){return new Promise((resolve,reject)=>{if(!connection.objectStoreNames.contains('data')){resolve(null);return;}const r=connection.transaction('data').objectStore('data').get(key);r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);});}
-function dbPut(key,value){return new Promise((resolve,reject)=>{const tx=db.transaction('data','readwrite');tx.objectStore('data').put(value,key);tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error||Error('저장 중단'));});}
-function captureAll(){if(state!==mountedState)return;for(const mode of ['dialogue','document']){if(!engineReady[mode])continue;const engine=frames[mode]?.contentWindow?.LogStudioEngine;if(engine){const next=LS.validateEngine(engine.flush(),mode);if(JSON.stringify(next)!==JSON.stringify(state.engines[mode])){state.engines[mode]=next;dirty=true;editVersion++;}}}}
+const LS_REV_KEY='workshop_log_studio_rev_v1',LS_WRITE_LEASE_MS=30000;
+const LS_FALLBACK_REV_KEY='workshop_log_studio_fb_rev_v1';
+function lsEngineSettingsSig(engineState,mode){
+ const probe=LS.blank();
+ probe.engines[mode]=engineState;
+ return JSON.stringify(LS.settingsOnly(probe).engines[mode]);
+}
+let lsKnownRev='',lsWriteLocked=false,lsOwnActiveWriteRev='';
+window.__memoStorageLocked=true;
+function lsReadRev(){try{return localStorage.getItem(LS_REV_KEY)||'';}catch{return '';}}
+function lsParseRevTs(r){return Number(/^[wc]:(\d+)-/.exec(r)?.[1]||0);}
+function lsMakeRev(prefix='c:',ts=Date.now()){return prefix+ts+'-'+Math.random().toString(36).slice(2,10);}
+function lsTryWriteRev(rev){try{localStorage.setItem(LS_REV_KEY,rev);return true;}catch{return false;}}
+function lsIsActiveWriteRev(r){
+ if(!r.startsWith('w:'))return false;
+ const age=Date.now()-Number(r.slice(2).split('-')[0]);
+ return age>=-5000&&age<LS_WRITE_LEASE_MS;
+}
+function lsHasRealLock(){return typeof navigator!=='undefined'&&typeof navigator.locks?.request==='function';}
+async function withLsWriteLock(fn){return lsHasRealLock()?navigator.locks.request('memo_log_studio_write_lock',fn):fn();}
+function lsLock(){
+ lsWriteLocked=true;window.__memoStorageLocked=true;
+ $('#save-status').textContent='다른 탭 변경 · 새로고침 필요';
+ issue('다른 탭에서 설정이 변경되어 덮어쓰기 방지를 위해 이 탭 저장을 잠갔습니다. 새로고침해 주세요.');
+ return false;
+}
+window.addEventListener('storage',e=>{if(e.key===LS_REV_KEY&&e.newValue&&lsKnownRev&&e.newValue!==lsKnownRev)lsLock();});
+function lsCanSave(allowOwnInFlight=false){
+ if(!loaded||lsWriteLocked||window.__memoStorageLocked)return false;
+ const curRev=lsReadRev();
+ if(allowOwnInFlight&&lsOwnActiveWriteRev&&curRev===lsOwnActiveWriteRev)return true;
+ if((lsIsActiveWriteRev(curRev)&&!lsHasRealLock())||curRev!==lsKnownRev)return lsLock();
+ return true;
+}
+function dbPut(key,value,claimedRev){return new Promise((resolve,reject)=>{
+ const tx=db.transaction('data','readwrite');
+ tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error||Error('저장 중단'));
+ const check=()=>{if(lsReadRev()===claimedRev)return true;tx.abort();return false;};
+ if(check())tx.objectStore('data').put(value,key).onsuccess=check;
+});}
+function captureAll(){if(state!==mountedState)return;for(const mode of ['dialogue','document']){if(!engineReady[mode])continue;const engine=frames[mode]?.contentWindow?.LogStudioEngine;if(engine){const next=LS.validateEngine(engine.flush(),mode);const settingsChanged=lsEngineSettingsSig(next,mode)!==lsEngineSettingsSig(state.engines[mode],mode);state.engines[mode]=next;if(settingsChanged){dirty=true;editVersion++;}}}}
 function retainPrevious(incoming,previous,label){
  const known=new Set(incoming.recovery.map(r=>JSON.stringify(r)));
  for(const r of previous.recovery||[])if(!known.has(JSON.stringify(r)))incoming.recovery.push(clone(r));
@@ -128,23 +167,111 @@ function retainPrevious(incoming,previous,label){
  if(!incoming.legacy&&previous.legacy)incoming.legacy=clone(previous.legacy);
  if(!incoming.legacyPrevious&&previous.legacyPrevious)incoming.legacyPrevious=clone(previous.legacyPrevious);
 }
-function save(){
+let lsLastSaveIdbCommitted=false;window.__lsLastSaveIdbCommitted=false;
+function save(force=false,opts=null){
+ lsLastSaveIdbCommitted=false;window.__lsLastSaveIdbCommitted=false;
+ const optsObj=force&&typeof force==='object'?force:opts&&typeof opts==='object'?opts:null;
+ force=force===true||optsObj?.force===true;
+ const hasExpectedStartRev=!!optsObj&&Object.prototype.hasOwnProperty.call(optsObj,'expectedStartRev');
+ if(!force&&!lsCanSave(true))return Promise.resolve(false);
  clearTimeout(persistTimer);persistTimer=null;
  // Existing Drive helper assigns state before calling save/renderAll. Do not replace imported data with old iframes.
  if(state===mountedState)captureAll();
  const restoring=state!==mountedState;state=restoring?LS.settingsOnly(state):LS.normalize(state);wireState();if(!restoring)mountedState=state;else if(mountedState)retainPrevious(state,mountedState,'Drive 복원 전');
  const snapshot=LS.settingsOnly(state),version=editVersion;dirty=true;$('#save-status').textContent='저장 중…';
- persistQueue=persistQueue.catch(()=>{}).then(async()=>{try{if(db)await dbPut('current',snapshot);else localStorage.setItem(KEY,JSON.stringify(snapshot));if(version===editVersion){dirty=false;$('#save-status').textContent='설정만 로컬 저장됨';}writeFailed=false;return true;}catch(e){writeFailed=true;$('#save-status').textContent='설정 저장 실패 · 백업 필요';issue('설정 저장에 실패했습니다. 설정 백업 ↓로 저장하세요. 로그·이미지는 이 창에서만 유지되므로 필요한 결과물을 직접 내보내세요.');return false;}});return persistQueue;
+ persistQueue=persistQueue.catch(()=>{}).then(()=>withLsWriteLock(async()=>{
+  lsLastSaveIdbCommitted=false;window.__lsLastSaveIdbCommitted=false;
+  if(!force&&!lsCanSave(false))return false;
+  const current=lsReadRev();
+  if(hasExpectedStartRev&&((lsIsActiveWriteRev(current)&&!lsHasRealLock())||current!==optsObj.expectedStartRev))return lsLock();
+  if(!force&&current!==lsKnownRev)return lsLock();
+  const prevRev=current||lsKnownRev,ts=Math.max(Date.now(),lsParseRevTs(prevRev)+1);
+  const claimedRev=lsMakeRev('w:',ts),finalRev=lsMakeRev('c:',ts+1);
+  let undoFallback=()=>{};
+  let prevFb=null;try{prevFb=localStorage.getItem(LS_FALLBACK_REV_KEY);}catch{}
+  if(!lsTryWriteRev(claimedRev))throw Error('저장 리비전 기록 실패');
+  lsOwnActiveWriteRev=claimedRev;
+  try{
+  try{
+   if(db){
+    await dbPut('current',snapshot,claimedRev);
+    lsLastSaveIdbCommitted=true;window.__lsLastSaveIdbCommitted=true;
+   }
+   else{
+    const raw=JSON.stringify(snapshot),before=localStorage.getItem(KEY),beforeFb=localStorage.getItem(LS_FALLBACK_REV_KEY);
+    if(lsReadRev()!==claimedRev)return lsLock();
+    const rollback=()=>{
+     if(before===null)localStorage.removeItem(KEY);else localStorage.setItem(KEY,before);
+     if(beforeFb===null)localStorage.removeItem(LS_FALLBACK_REV_KEY);else localStorage.setItem(LS_FALLBACK_REV_KEY,beforeFb);
+    };
+    undoFallback=()=>{
+     try{
+      if(localStorage.getItem(KEY)===raw&&localStorage.getItem(LS_FALLBACK_REV_KEY)===finalRev)rollback();
+     }catch{lsLock();}
+    };
+    try{
+     localStorage.setItem(KEY,raw);
+     localStorage.setItem(LS_FALLBACK_REV_KEY,finalRev);
+    }catch(lsErr){
+     try{if(lsReadRev()===claimedRev)rollback();else undoFallback();}catch{lsLock();}
+     throw lsErr;
+    }
+   }
+  }catch(e){
+   if(lsReadRev()!==claimedRev)return lsLock();
+   if(prevRev){if(!lsTryWriteRev(prevRev))lsLock();}
+   else try{localStorage.removeItem(LS_REV_KEY);}catch{lsLock();}
+   throw e;
+  }
+  if(lsReadRev()!==claimedRev){undoFallback();return lsLock();}
+  if(!lsTryWriteRev(finalRev)){
+   if(!db){
+    undoFallback();
+    if(lsReadRev()===claimedRev){
+     if(prevRev){if(!lsTryWriteRev(prevRev))lsLock();}
+     else try{localStorage.removeItem(LS_REV_KEY);}catch{lsLock();}
+    }else lsLock();
+    throw Error('저장 확정 실패');
+   }
+   if(lsReadRev()===claimedRev)lsTryWriteRev(claimedRev.slice(0,-1)+'!');
+   lsWriteLocked=true;window.__memoStorageLocked=true;
+   throw Error('저장 확정 실패');
+  }
+  if(lsReadRev()!==finalRev){undoFallback();return lsLock();}
+  lsKnownRev=finalRev;lsOwnActiveWriteRev='';
+  try{
+   if(db){
+    if(lsReadRev()===finalRev&&localStorage.getItem(LS_FALLBACK_REV_KEY)===prevFb){
+     localStorage.removeItem(LS_FALLBACK_REV_KEY);localStorage.removeItem(KEY);
+    }
+   }
+  }catch{}
+  if(force){lsWriteLocked=false;if(loaded)window.__memoStorageLocked=false;issue('');}
+  if(version===editVersion){dirty=false;$('#save-status').textContent='설정만 로컬 저장됨';}
+  writeFailed=false;return true;
+  }finally{if(lsOwnActiveWriteRev===claimedRev)lsOwnActiveWriteRev='';}
+ })).catch(()=>{
+  writeFailed=true;
+  if(lsLastSaveIdbCommitted){
+   $('#save-status').textContent='IndexedDB 저장 완료 · 리비전 기록 실패 · 새로고침 필요';
+   issue('설정은 IndexedDB에 저장됐지만 리비전 기록에 실패해 저장을 잠갔습니다. 새로고침해 주세요.');
+   return false;
+  }
+  $('#save-status').textContent='설정 저장 실패 · 백업 필요';
+  issue('설정 저장에 실패했습니다. 설정 백업 ↓로 저장하세요. 로그·이미지는 이 창에서만 유지되므로 필요한 결과물을 직접 내보내세요.');
+  return false;
+ });
+ return persistQueue;
 }
-function scheduleSave(){dirty=true;editVersion++;$('#save-status').textContent='편집 중…';clearTimeout(persistTimer);persistTimer=setTimeout(save,500);}
+function scheduleSave(){if(!loaded||lsWriteLocked||window.__memoStorageLocked)return;dirty=true;editVersion++;$('#save-status').textContent='편집 중…';clearTimeout(persistTimer);persistTimer=setTimeout(save,500);}
 function seedScript(mode,snapshot){const payload=JSON.stringify(snapshot).replace(/</g,'\\u003c').replace(/>/g,'\\u003e').replace(/&/g,'\\u0026');return '<script>window.__LOG_STUDIO_MODE__='+JSON.stringify(mode)+';window.__LOG_STUDIO_SEED__='+payload+';<\/script>';}
 function engineHTML(mode){const bytes=Uint8Array.from(atob(assets[mode]),c=>c.charCodeAt(0));const html=new TextDecoder().decode(bytes);return html.replace('<!-- LOG_STUDIO_SEED -->',()=>seedScript(mode,{...state.engines[mode],fontLibrary:state.fonts||[],selectedFont:state.fontSelections?.[mode]||''}));}
 function mount(mode){engineReady[mode]=false;const section=$('#pane-'+mode);section.innerHTML='';const frame=document.createElement('iframe');frame.title=mode==='dialogue'?'대화형 로그 편집기':'문서형 로그 편집기';frame.setAttribute('sandbox','allow-scripts allow-same-origin allow-modals allow-downloads allow-popups allow-popups-to-escape-sandbox');frame.setAttribute('allow','clipboard-read; clipboard-write');frames[mode]=frame;section.appendChild(frame);frame.srcdoc=engineHTML(mode);}
-function switchMode(mode){captureAll();state.active=mode;for(const kind of ['dialogue','document']){$('#pane-'+kind).hidden=kind!==mode;$('#mode-'+kind).setAttribute('aria-selected',String(kind===mode));$('#mode-'+kind).tabIndex=kind===mode?0:-1;}requestAnimationFrame(()=>{const child=frames[mode]?.contentWindow;if(child)child.dispatchEvent(new child.Event('resize'));});$('#mode-note').textContent=mode==='dialogue'?'대화·말풍선 · Cupcake':'표지·본문 카드 · Mosaic';scheduleSave();}
+function switchMode(mode,silent=false){captureAll();const prevActive=state.active;state.active=mode;for(const kind of ['dialogue','document']){$('#pane-'+kind).hidden=kind!==mode;$('#mode-'+kind).setAttribute('aria-selected',String(kind===mode));$('#mode-'+kind).tabIndex=kind===mode?0:-1;}requestAnimationFrame(()=>{const child=frames[mode]?.contentWindow;if(child)child.dispatchEvent(new child.Event('resize'));});$('#mode-note').textContent=mode==='dialogue'?'대화·말풍선 · Cupcake':'표지·본문 카드 · Mosaic';if(!silent&&prevActive!==mode)scheduleSave();}
 function wireState(){Object.defineProperty(state,'toJSON',{configurable:true,value:()=>LS.settingsOnly(state)});}
-function renderAll(){state=LS.normalize(state);wireState();mountedState=state;mount('dialogue');mount('document');switchMode(state.active);}
+function renderAll(){state=LS.normalize(state);wireState();mountedState=state;mount('dialogue');mount('document');switchMode(state.active,true);}
 function render(){renderAll();}
-window.LogStudioHost={receive(source,mode,kind,payload){if(!['dialogue','document'].includes(mode)||frames[mode]?.contentWindow!==source)return;if(kind==='error'){issue((mode==='dialogue'?'대화형':'문서형')+' 오류: '+payload.message);return;}if(kind==='font-selection'){state.fontSelections[mode]=(state.fonts||[]).some(f=>f.id===payload.id)?payload.id:'';scheduleSave();return;}if(kind==='ready'||kind==='change'){try{state.engines[mode]=LS.validateEngine(payload,mode);engineReady[mode]=true;scheduleSave();}catch(e){issue(e.message);}}}};
+window.LogStudioHost={receive(source,mode,kind,payload){if(!['dialogue','document'].includes(mode)||frames[mode]?.contentWindow!==source)return;if(kind==='error'){issue((mode==='dialogue'?'대화형':'문서형')+' 오류: '+payload.message);return;}if(kind==='font-selection'){state.fontSelections[mode]=(state.fonts||[]).some(f=>f.id===payload.id)?payload.id:'';scheduleSave();return;}if(kind==='ready'||kind==='change'){try{const next=LS.validateEngine(payload,mode);const settingsChanged=kind==='change'&&lsEngineSettingsSig(next,mode)!==lsEngineSettingsSig(state.engines[mode],mode);state.engines[mode]=next;engineReady[mode]=true;if(settingsChanged&&!lsWriteLocked)scheduleSave();}catch(e){issue(e.message);}}}};
 function syncCustomFonts(){for(const mode of ['dialogue','document']){const engine=frames[mode]?.contentWindow?.LogStudioEngine;engine?.setCustomFonts?.(state.fonts,state.fontSelections[mode])?.catch(e=>toast(e.message));}}
 function fontManager(){
  const options='<option value="">편집기 기본 글꼴 사용</option>'+(state.fonts||[]).map(f=>`<option value="${f.id}">${esc(f.name)}</option>`).join('');
@@ -177,29 +304,91 @@ function backupInfo(){openModal('설정 백업 안내',`<p><b>테마·프리셋�
 function addRecovery(label){state.recovery.push({id:Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,6),label,createdAt:new Date().toISOString(),engines:clone(state.engines),active:state.active});}
 function copyMode(){captureAll();const source=state.active,target=source==='dialogue'?'document':'dialogue';if(!engineReady[source]||!engineReady[target]){toast('편집기가 준비된 뒤 다시 눌러주세요.');return;}openModal('다른 형식으로 복사',`<p>현재 ${source==='dialogue'?'대화':'문서'}를 ${target==='dialogue'?'대화형':'문서형'} 작업으로 복사합니다.</p><p class="hint">원본은 유지되며, 대상 탭의 기존 내용도 복원본에 보관합니다. 표지·부분 접기·서식 등 전용 문법은 다른 형식에서 같은 모양으로 표현되지 않을 수 있습니다.</p><div class="row"><button id="confirm-copy" class="primary">복사하고 ${target==='dialogue'?'대화형':'문서형'} 열기</button><button id="cancel-copy">취소</button></div>`);$('#cancel-copy').onclick=()=>$('#modal').close();$('#confirm-copy').onclick=()=>{try{captureAll();const converted=source==='dialogue'?LS.dialogueToDocument(state.engines[source],state.engines[target]):LS.documentToDialogue(state.engines[source],state.engines[target]);addRecovery('형식 복사 전 · '+new Date().toLocaleString('ko-KR'));state.engines[target]=converted;mount(target);switchMode(target);save();$('#modal').close();toast('복사했습니다. 원본과 복사 전 작업도 보존했습니다.');}catch(e){toast(e.message);}};}
 function recoveries(){openModal('복원본',`<p class="hint">형식 복사·전체 불러오기 전에 보관한 작업입니다. 복원본은 현재 창에서만 유지되며 저장·백업하지 않습니다.</p>${state.recovery.length?state.recovery.map(r=>`<div class="point"><span>${esc(r.label)}</span><button data-recover="${esc(r.id)}">복원</button></div>`).join(''):'<p class="hint">아직 복원본이 없습니다.</p>'}`);$('#modal-body').querySelectorAll('[data-recover]').forEach(button=>button.onclick=()=>{captureAll();const r=clone(state.recovery.find(r=>r.id===button.dataset.recover));addRecovery('복원하기 전 · '+new Date().toLocaleString('ko-KR'));state.engines=r.engines;state.active=r.active;renderAll();save();$('#modal').close();toast('복원했습니다.');});}
-$('#mode-dialogue').onclick=()=>switchMode('dialogue');$('#mode-document').onclick=()=>switchMode('document');$('#backup').onclick=backup;$('#restore').onclick=()=>$('#restore-file').click();$('#copy-mode').onclick=copyMode;$('#restore-point').onclick=recoveries;$('#backup-info').onclick=backupInfo;$('#modal-close').onclick=()=>$('#modal').close();
+$('#mode-dialogue').onclick=()=>switchMode('dialogue');$('#mode-document').onclick=()=>switchMode('document');$('#backup').onclick=backup;let lsRestoreClickRev=null;
+$('#restore').onclick=()=>{lsRestoreClickRev=lsReadRev();$('#restore-file').click();};$('#copy-mode').onclick=copyMode;$('#restore-point').onclick=recoveries;$('#backup-info').onclick=backupInfo;$('#modal-close').onclick=()=>$('#modal').close();
 $('.mode-tabs').addEventListener('keydown',event=>{if(!['ArrowLeft','ArrowRight','Home','End'].includes(event.key))return;event.preventDefault();const next=event.key==='Home'?'dialogue':event.key==='End'?'document':state.active==='dialogue'?'document':'dialogue';switchMode(next);$('#mode-'+next).focus();});
-$('#restore-file').addEventListener('change',async event=>{const file=event.target.files[0];event.target.value='';if(!file)return;try{if(file.size>500*1024*1024)throw Error('백업 파일은 500MB 이하로 불러오세요.');const incoming=LS.settingsOnly(JSON.parse(await file.text()));openModal('설정 백업 불러오기',`<p><b>${esc(file.name)}</b>의 테마·프리셋·설정을 불러옵니다. 로그·이미지는 가져오지 않습니다.</p><p class="hint">현재 양쪽 작업은 이 창의 임시 복원본에 보관합니다. 컵케이크/조각로그 전용 프리셋 파일은 각 탭 안의 가져오기에서 사용하세요.</p><div class="row"><button class="primary" id="confirm-restore">불러오기</button><button id="cancel-restore">취소</button></div>`);$('#cancel-restore').onclick=()=>$('#modal').close();$('#confirm-restore').onclick=async()=>{captureAll();retainPrevious(incoming,state,'전체 불러오기 전');state=incoming;loaded=true;renderAll();await save();$('#modal').close();toast('설정만 불러왔습니다.');};}catch(e){toast('불러오기 실패: '+e.message);}});
-document.addEventListener('visibilitychange',()=>{if(document.hidden&&loaded)save();});
+$('#restore-file').addEventListener('cancel',()=>{lsRestoreClickRev=null;});
+$('#restore-file').addEventListener('change',async event=>{const clickRev=lsRestoreClickRev;lsRestoreClickRev=null;const startRev=typeof clickRev==='string'?clickRev:lsReadRev();const file=event.target.files[0];event.target.value='';if(!file)return;try{if(file.size>500*1024*1024)throw Error('백업 파일은 500MB 이하로 불러오세요.');const incoming=LS.settingsOnly(JSON.parse(await file.text()));openModal('설정 백업 불러오기',`<p><b>${esc(file.name)}</b>의 테마·프리셋·설정을 불러옵니다. 로그·이미지는 가져오지 않습니다.</p><p class="hint">현재 양쪽 작업은 이 창의 임시 복원본에 보관합니다. 컵케이크/조각로그 전용 프리셋 파일은 각 탭 안의 가져오기에서 사용하세요.</p><div class="row"><button class="primary" id="confirm-restore">불러오기</button><button id="cancel-restore">취소</button></div>`);$('#cancel-restore').onclick=()=>$('#modal').close();$('#confirm-restore').onclick=async()=>{captureAll();const prevState=state;retainPrevious(incoming,state,'전체 불러오기 전');state=incoming;loaded=true;renderAll();const ok=await save(true,{expectedStartRev:startRev});if(!ok){if(lsLastSaveIdbCommitted){$('#modal').close();toast('설정은 저장됐지만 리비전 기록에 실패해 저장을 잠갔습니다. 새로고침해 주세요.');return;}state=prevState;renderAll();}$('#modal').close();toast(ok?'설정만 불러왔습니다.':'설정 저장에 실패해 이전 화면으로 돌아갔습니다.');};}catch(e){toast('불러오기 실패: '+e.message);}});
+document.addEventListener('visibilitychange',()=>{if(document.hidden&&loaded&&!lsWriteLocked){captureAll();if(dirty)save();}});
 // Embedded browsers may suppress the native beforeunload prompt and cancel navigation.
 // The user requested direct return without a discard confirmation.
 function navigateToIndex(){location.assign(new URL($('.back').getAttribute('href'),location.href).href);}
 async function leaveForIndex(){
- try{if(loaded&&!await save()){toast('설정 저장에 실패했습니다. 설정 백업 후 다시 시도하세요.');return;}leavingForIndex=true;navigateToIndex();}
+ try{if(loaded&&dirty&&!lsWriteLocked&&!await save()){toast('설정 저장에 실패했습니다. 설정 백업 후 다시 시도하세요.');return;}leavingForIndex=true;navigateToIndex();}
  catch(e){leavingForIndex=false;toast('목차로 이동하지 못했습니다: '+e.message);}
 }
 $('.back').addEventListener('click',event=>{
  if(event.ctrlKey||event.metaKey||event.shiftKey||event.altKey||event.button!==0)return;
  event.preventDefault();captureAll();leaveForIndex();
 });
-window.addEventListener('beforeunload',event=>{if(!loaded||leavingForIndex)return;captureAll();if(dirty||writeFailed||hasCurrentContent()){save();event.preventDefault();event.returnValue='';}});
+window.addEventListener('beforeunload',event=>{if(!loaded||leavingForIndex)return;captureAll();if(dirty||writeFailed){if(!lsWriteLocked)save();event.preventDefault();event.returnValue='';}else if(hasCurrentContent()){event.preventDefault();event.returnValue='';}});
 function hasCurrentContent(){const d=state.engines.dialogue.work,m=state.engines.document.work;return !!(d?.blocks?.some(b=>b.text.trim())||d?.images?.length||d?.preset?.input?.botAvatar||d?.preset?.input?.personaAvatar||d?.fields?.['log-title']||m?.cards?.some(c=>c.body?.trim())||m?.fields?.imgUrl||m?.fields?.profileCharImage||m?.fields?.profileUserImage||m?.fields?.logTitle);}
 async function init(){
  try{
-  try{db=await openDB(DB);}catch{db=null;}
-  let raw=db?await dbGet(db,'current'):null;
-  if(!raw)try{raw=JSON.parse(localStorage.getItem(KEY)||'null');}catch{}
-  if(raw)state=LS.normalize(raw);else{
+  let openDbFailed=false,idbUnreadRisk=false;
+  if(typeof indexedDB!=='undefined'){try{db=await openDB(DB);}catch{db=null;openDbFailed=true;}}
+  let raw=null;
+  await withLsWriteLock(async()=>{
+   const preRb=lsReadRev();
+   let fbRev='',lsStr=null,lsRaw=null,readFailed=false;
+   try{fbRev=localStorage.getItem(LS_FALLBACK_REV_KEY)||'';}catch{readFailed=true;}
+   try{lsStr=localStorage.getItem(KEY);}catch{readFailed=true;}
+   if(lsStr)try{lsRaw=JSON.parse(lsStr);}catch{if((fbRev&&fbRev===preRb)||!db)readFailed=true;}
+   if(fbRev&&fbRev===preRb&&!lsRaw)readFailed=true;
+   const fallbackIsCurrent=!!(lsRaw&&fbRev&&preRb&&fbRev===preRb);
+   idbUnreadRisk=!db&&!fallbackIsCurrent;
+   if(idbUnreadRisk){
+    raw=lsRaw&&fbRev?lsRaw:null;
+    lsKnownRev=preRb;lsWriteLocked=true;window.__memoStorageLocked=true;
+    $('#save-status').textContent='저장소 열기 실패 · 잠금됨';
+    issue('IndexedDB를 열지 못해 기존 설정을 확인하지 못했습니다. 기존 데이터 보호를 위해 자동 저장을 잠갔습니다. 새로고침하거나 설정 백업·Drive에서 복원하세요.');
+    return;
+   }
+   let rb=preRb,revWriteFailed=false;
+   if(rb.startsWith('w:')&&rb.endsWith('!'))revWriteFailed=true;
+   else if(!rb||(rb.startsWith('w:')&&!lsIsActiveWriteRev(rb))){
+    const healed=lsMakeRev();
+    if(lsReadRev()===rb&&lsTryWriteRev(healed))rb=healed;
+    else revWriteFailed=true;
+   }
+   const idbRaw=db?await dbGet(db,'current'):null;
+   if(lsStr&&!lsRaw&&!idbRaw)readFailed=true;
+   const useFallback=!!(lsRaw&&(fallbackIsCurrent||!idbRaw));
+   raw=useFallback?lsRaw:idbRaw;
+   const ra=lsReadRev();
+   let revUnstable=revWriteFailed||readFailed||lsIsActiveWriteRev(rb)||ra!==rb;
+   if(useFallback&&db&&!revUnstable&&raw){
+    const normalizedFallback=LS.settingsOnly(raw),prevRev=rb,claimedRev=lsMakeRev('w:');
+    if(lsReadRev()!==rb||!lsTryWriteRev(claimedRev))revUnstable=true;
+    else{
+     try{
+      await dbPut('current',normalizedFallback,claimedRev);
+      if(lsReadRev()!==claimedRev)revUnstable=true;
+      else{
+       const finalRev=lsMakeRev('c:');
+       if(!lsTryWriteRev(finalRev)){
+        if(lsReadRev()===claimedRev)lsTryWriteRev(claimedRev.slice(0,-1)+'!');
+        revWriteFailed=revUnstable=true;
+       }else if(lsReadRev()!==finalRev)revUnstable=true;
+       else{
+        rb=finalRev;
+        try{
+         if(lsReadRev()===finalRev&&localStorage.getItem(LS_FALLBACK_REV_KEY)===fbRev){
+          localStorage.removeItem(LS_FALLBACK_REV_KEY);localStorage.removeItem(KEY);
+         }
+        }catch{}
+       }
+      }
+     }catch{
+      if(lsReadRev()!==claimedRev||!lsTryWriteRev(prevRev)||lsReadRev()!==prevRev)revUnstable=true;
+     }
+    }
+   }
+   lsKnownRev=rb;lsWriteLocked=revUnstable;window.__memoStorageLocked=revUnstable;
+   if(revWriteFailed||readFailed){$('#save-status').textContent='저장 확인 실패 · 복원 필요';issue('저장 상태를 확인할 수 없어 자동 저장을 잠갔습니다.');}
+   else if(revUnstable)lsLock();
+  });
+  if(raw)state=LS.normalize(raw);else if(!openDbFailed&&!idbUnreadRisk){
    let old=null,previous=null;try{const oldDB=await openDB(OLD_DB);old=await dbGet(oldDB,'current');previous=await dbGet(oldDB,'previous');oldDB.close();}catch{}
    if(old){state=LS.migrate(old);if(previous)state.legacyPrevious=previous;}
    else{let legacy=null;try{legacy=localStorage.getItem('workshop_log_studio_v1');}catch{}if(legacy)state=LS.migrate(JSON.parse(legacy));}

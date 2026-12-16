@@ -194,8 +194,18 @@ function makePill(word,isAuto){
   span.className=isAuto?'pill-auto':'pill';
   span.textContent=word;
   if(isAuto)span.title='description 자동 추출 — 실제 트리거 워드가 아닐 수 있음';
-  span.addEventListener('click',()=>{
-    navigator.clipboard.writeText(word).then(()=>{const orig=span.textContent;span.textContent='복사됨!';setTimeout(()=>{span.textContent=orig;},800);});
+  let copyTimer=null;
+  span.addEventListener('click',async()=>{
+    let ok=false;
+    try{
+      if(navigator.clipboard&&navigator.clipboard.writeText){await navigator.clipboard.writeText(word);ok=true;}
+    }catch{}
+    if(!ok){
+      try{const ta=document.createElement('textarea');ta.value=word;ta.style.cssText='position:fixed;opacity:0;pointer-events:none';document.body.appendChild(ta);ta.select();ok=!!document.execCommand('copy');ta.remove();}catch{}
+    }
+    clearTimeout(copyTimer);
+    span.textContent=ok?'복사됨!':'복사 실패';
+    copyTimer=setTimeout(()=>{span.textContent=word;copyTimer=null;},800);
   });
   return span;
 }
@@ -241,7 +251,7 @@ function renderResult(bodyEl,data,hash,fileName){
 
   // 썸네일
   const thumb=document.createElement('div');thumb.className='result-thumb';
-  if(imageUrl){
+  if(typeof imageUrl==='string'&&/^https?:\/\//i.test(imageUrl)){
     const img=document.createElement('img');
     img.src=imageUrl;
     img.alt='preview';
@@ -262,7 +272,7 @@ function renderResult(bodyEl,data,hash,fileName){
   if(versionName){const v=document.createElement('span');v.className='result-version';v.textContent=versionName;modelTitle.append(v);}
 
   const hashSpan=document.createElement('span');hashSpan.className='hash-val';hashSpan.textContent=hash.slice(0,32)+'…';
-  const link=document.createElement('a');link.className='link-btn';link.href=url;link.target='_blank';
+  const link=document.createElement('a');link.className='link-btn';link.href=url;link.target='_blank';link.rel='noopener noreferrer';
   link.innerHTML='<svg viewBox="0 0 24 24"><path d="M19 19H5V5h7V3H5a2 2 0 00-2 2v14a2 2 0 002 2h14a2 2 0 002-2v-7h-2v7zM14 3v2h3.59l-9.83 9.83 1.41 1.41L19 6.41V10h2V3h-7z"/></svg>';
   link.append(document.createTextNode('civitai에서 보기'));
 

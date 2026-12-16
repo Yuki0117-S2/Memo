@@ -18,6 +18,11 @@
   let tokenClient=null;
   let accessToken='';
   let pendingAuthResolve=null;
+  let inFlightAuthPromise=null;
+  let loraDriveBusy=false;
+  let genericDriveBusy=false;
+  let driveRestoreBusy=false;
+  let rgDriveRestoring=false;
 
   function q(sel){return document.querySelector(sel)}
   function safeToast(msg){
@@ -83,11 +88,11 @@
   function nowIso(){return new Date().toISOString()}
   function jsonClone(v){return JSON.parse(JSON.stringify(v))}
   function deviceName(){
-    let v=localStorage.getItem(DRIVE_DEVICE_KEY)||'';
+    let v='';try{v=localStorage.getItem(DRIVE_DEVICE_KEY)||'';}catch(_){}
     if(!v){
       const isMobile=/Android|iPhone|iPad|Mobile/i.test(navigator.userAgent||'');
       v=isMobile?'mobile':'desktop';
-      localStorage.setItem(DRIVE_DEVICE_KEY,v);
+      try{localStorage.setItem(DRIVE_DEVICE_KEY,v);}catch(_){}
     }
     return v;
   }
@@ -157,38 +162,238 @@
   function loraImgFileName(cardId){
     return 'lora_lab_img_'+String(cardId||'').replace(/[^a-zA-Z0-9_-]/g,'')+'.json';
   }
-  // 이미지 세트 변경 감지용 시그니처(재업로드 스킵 판단). id + dataUrl 길이 조합.
+  // 내용 기반 고속 64비트급 해시(길이가 같고 내용이 다른 이미지도 구분)
+  function loraContentHash(str){
+    const s=String(str||'');
+    let h1=0x811c9dc5,h2=0x01000193;
+    for(let i=0;i<s.length;i++){
+      const c=s.charCodeAt(i);
+      h1=Math.imul(h1^c,0x01000193)>>>0;
+      h2=Math.imul(h2^((c<<3)^i),0x85ebca6b)>>>0;
+    }
+    return h1.toString(16).padStart(8,'0')+h2.toString(16).padStart(8,'0');
+  }
+  // 이미지 세트 변경 감지용 시그니처(v2: id + 길이 + 내용 해시 조합).
+  const loraSigHasImages=sig=>typeof sig==='string'&&sig.trim()!==''&&sig!=='v2:'&&sig!=='v1:';
   function loraCardImageSig(card){
     const imgs=Array.isArray(card&&card.images)?card.images:[];
-    return imgs.map(im=>(im&&im.id||'')+':'+(im&&im.dataUrl?im.dataUrl.length:0)).join('|');
+    return 'v2:'+imgs.map(im=>(im&&im.id||'')+':'+(im&&im.dataUrl?im.dataUrl.length+':'+loraContentHash(im.dataUrl):'0:0')).join('|');
   }
 
+  // 이미지는 불변 문자열 참조만 유지한다. 저장 중 편집과 분리하면서 전체 카드 JSON 생성을 피한다.
+  function loraDriveSnapshot(cards){
+    if(!Array.isArray(cards))throw new Error('LoRA 카드 목록을 읽지 못해 저장을 중단했어.');
+    return cards.map(card=>{
+      const {images=[],representativeImage,rawMetadata,...fields}=card;
+      if(!Array.isArray(images)||images.some(im=>!im||typeof im.dataUrl!=='string'||!im.dataUrl))
+        throw new Error('LoRA 이미지가 손상돼 저장을 중단했어. 원본 카드를 확인해줘.');
+      const snapshot=jsonClone(fields);
+      snapshot.images=images.map(({id,name,dataUrl,addedAt})=>({id,name,dataUrl,addedAt}));
+      return snapshot;
+    });
+  }
+  function loraLegacyMatches(card,images){
+    if(!Array.isArray(images)||!images.length||!images.every(im=>im&&typeof im.dataUrl==='string'&&im.dataUrl))return false;
+    const meta=card.imageMeta;
+    if(Array.isArray(meta)&&(meta.length!==images.length||meta.some((m,i)=>m.id&&m.id!==images[i].id)))return false;
+    const sig=card.imageSig||'';
+    if(!sig)return true;
+    const legacy=images.map(im=>(im.id||'')+':'+im.dataUrl.length).join('|');
+    return sig===legacy||sig==='v1:'+legacy;
+  }
+
+  // 앱별 짧은 쓰기 구간만 조율한다. 백업과 별개인 임시 파일을 만들고 자신의 ID만 정리한다.
+  // 중단된 작업은 Drive가 부여한 파일 생성 시각을 기준으로 만료시킨다.
+  const DRIVE_COMMIT_TTL=10*60*1000;
+  let activeDriveCommit=null;
+  async function acquireDriveCommit(){
+    const name='memo_commit_'+appFileName();
+    const start=Date.now();
+    const marker=await writeDriveFile(null,{kind:'memo-drive-commit',version:1},name);
+    if(!marker?.id||marker.name!==name)throw new Error('Drive 저장 잠금을 확인할 수 없어 중단했어.');
+    const release=async()=>{
+      if(activeDriveCommit===check)activeDriveCommit=null;
+      try{await driveFetch(DRIVE_API+'/'+encodeURIComponent(marker.id),{method:'DELETE'});}
+      catch(_){console.warn('Drive 임시 잠금은 자동 만료됩니다.');}
+    };
+    const check=()=>{
+      const elapsed=Date.now()-start;
+      if(elapsed<0||elapsed>=DRIVE_COMMIT_TTL/2)throw new Error('Drive 저장 잠금 시간이 지나 중단했어. 목록을 확인하고 다시 저장해줘.');
+    };
+    const verify=async()=>{
+      for(let attempt=0;attempt<3;attempt++){
+        const files=await listDriveFilesByName(name);
+        const own=files.find(f=>f.id===marker.id);
+        if(!own){
+          if(attempt===2)throw new Error('Drive에서 저장 잠금 파일을 확인하지 못했어. 잠시 후 다시 저장해줘.');
+          await new Promise(resolve=>setTimeout(resolve,250));
+          continue;
+        }
+        const created=Date.parse(own.createdTime);
+        for(const other of files){
+          if(other.id===marker.id)continue;
+          const age=created-Date.parse(other.createdTime);
+          if(!Number.isFinite(age)||age<DRIVE_COMMIT_TTL)
+            throw new Error('다른 기기나 탭도 저장 중이라 중단했어. 작업이 끝나면 다시 저장해줘. 중단된 잠금은 10분 후 만료돼.');
+        }
+        check();
+        return;
+      }
+    };
+    try{
+      await verify();
+      activeDriveCommit=check;
+      return {verify,release};
+    }catch(e){await release();throw e;}
+  }
+
+  async function driveMainStamp(file){
+    const stamp=file?await rgReadFileStamp(file.id):'';
+    if(file&&!stamp)throw new Error('Drive 메인 파일 변경 검증 정보를 받지 못해 덮어쓰기를 중단했어.');
+    return stamp;
+  }
+  // 구버전은 잠금 없이 최신 파일 ID에 바로 쓴다. 현재 최신본은 절대로 쓰기 대상으로 선택하지 않는다.
+  // 같은 이름의 직전 세대 중 이력이 최신본에 포함된 경우에만 교대로 쓴다.
+  function driveCopyCovered(current,previous,maxSlots){
+    if(!Array.isArray(previous)||!previous.length||previous.length>maxSlots)return false;
+    return current.some((head,i)=>{
+      if(!head||!head.savedAt||head.savedAt!==previous[0]?.savedAt)return false;
+      const keep=Math.min(previous.length,maxSlots-i);
+      return keep>0&&i+keep<=current.length&&previous.slice(0,keep).every((slot,j)=>rgJsonEqual(slot,current[i+j]));
+    });
+  }
+
+  // 일부 초기 버전은 정렬 없이 첫 파일을 선택한다. 그 버전이 선택하는 ID도 재사용에서 제외한다.
+  async function legacyDriveHeadId(name){
+    const safe=String(name).replace(/'/g,"\\'");
+    const params=new URLSearchParams({spaces:'appDataFolder',fields:'files(id,name,modifiedTime,size)',
+      q:`name='${safe}' and 'appDataFolder' in parents and trashed=false`});
+    const data=await (await driveFetch(DRIVE_API+'?'+params.toString())).json();
+    if(!data.files?.[0]?.id)throw new Error('구버전 백업 위치를 확인하지 못해 저장을 중단했어.');
+    return data.files[0].id;
+  }
+  // 중간 파일을 재사용하다 보면 보호한 파일과 겹치는 이력이 슬롯 한도 밖으로 밀려난다.
+  // 이력이 확인된 파일 한 개만 기록하고, Drive에서 그 파일이 바뀌면 기록을 무효화한다.
+  function isDriveRotationCopy(data,name){
+    if(!data?.kind||!name||!Array.isArray(data.slots)||!data.slots.length)return false;
+    if(isLoRALabApp())return data.kind==='lora-lab-drive-slots-split'&&data.version===2&&data.appFile===name;
+    const app=typeof GIST_FILE_NAME!=='undefined'&&GIST_FILE_NAME?GIST_FILE_NAME:name;
+    return data.kind==='workshop-drive-slots'&&data.version===1&&data.appFile===app;
+  }
+  function driveRotationSpare(data,name){
+    return isDriveRotationCopy(data,name)?data.rotationSpare:null;
+  }
+  function matchesRotationSpare(spare,id,stamp){
+    return !!(spare&&id&&stamp&&spare.id===id&&spare.stamp===stamp);
+  }
+  async function driveRotationTarget(name,file,stamp,slots,maxSlots,spare){
+    const files=await listDriveFilesByName(name);
+    if((files[0]?.id||'')!==(file?.id||''))throw new Error('백업 목록이 바뀌어 저장을 중단했어. 다시 저장해줘.');
+    const legacyId=files.length>1?await legacyDriveHeadId(name):'';
+    // 정렬 방식에 따라 최신본과 구버전이 읽는 파일이 다르면 한 세대를 더 거쳐 겹치는 이력을 확인한다.
+    let covered=slots,nextSpare=null,plan={target:null,stamp};
+    for(const candidate of files.slice(1)){
+      if(!candidate.id||candidate.id===file.id)continue;
+      const before=await driveMainStamp(candidate);
+      let data;
+      try{data=await readDriveFile(candidate.id);}
+      catch(e){if(e instanceof SyntaxError||e.rgSlotCorrupt)continue;throw e;}
+      if(!isDriveRotationCopy(data,name)||data.slots.length>maxSlots)continue;
+      if(!driveCopyCovered(slots,data.slots,maxSlots)&&!driveCopyCovered(covered,data.slots,maxSlots)&&
+         !matchesRotationSpare(spare,candidate.id,before))continue;
+      covered=data.slots;
+      if(candidate.id!==legacyId)plan={target:candidate,previousStamp:before,stamp};
+      else nextSpare={id:candidate.id,stamp:before};
+    }
+    if(nextSpare)plan.spare=nextSpare;
+    return plan;
+  }
+  async function publishDriveSlots(commit,name,source,plan,payload){
+    await commit.verify();
+    const {target,previousStamp,stamp}=plan;
+    const legacyId=target?await legacyDriveHeadId(name):'';
+    const head=await findDriveFileByName(name);
+    if((target&&target.id===legacyId)||(head?.id||'')!==(source?.id||'')||await driveMainStamp(head)!==stamp||
+       (target&&await driveMainStamp(target)!==previousStamp))
+      throw new Error('다른 창이나 기기에서 백업을 변경해 저장을 중단했어. 목록을 확인하고 다시 저장해줘.');
+    const written=await writeDriveFile(target?.id||null,payload,name);
+    if(!written?.id||(target&&written.id!==target.id))throw new Error('새 백업 파일을 확인할 수 없어. 목록을 다시 확인해줘.');
+    const rb=await readDriveFile(written.id);
+    if(!rgJsonEqual(rb,payload))throw new Error('저장 후 백업 내용이 변경됐어. 목록을 다시 확인해줘.');
+    const files=await listDriveFilesByName(name);
+    if(!files.some(f=>f.id===written.id))throw new Error('저장 결과가 목록에 없어. 잠시 후 다시 확인해줘.');
+    const concurrent=files[0].id!==written.id||(source&&await driveMainStamp(source)!==stamp);
+    return {written,rb,note:concurrent?'\n⚠ 동시에 저장된 다른 파일이 있어. 불러오기에서 두 저장본을 확인해줘.':''};
+  }
+
+  async function driveMergeBeforeWrite(find,file,stamp,slots,maxSlots,spare){
+    for(let round=1;round<=3;round++){
+      const cur=await find(), st=await driveMainStamp(cur);
+      if((cur?.id||'')===(file?.id||'')&&st===stamp)return {file,slots,stamp,spare};
+      if(round>=3)throw new Error('다른 기기에서 백업이 계속 갱신돼 덮어쓰기를 중단했어. 잠시 후 다시 저장해줘.');
+      if(!cur||maxSlots<=1)throw new Error('다른 기기에서 백업을 변경하거나 삭제해 저장을 중단했어.');
+      const latest=await readDriveFile(cur.id);
+      if(!Array.isArray(latest?.slots))throw new Error('변경된 Drive 백업을 읽지 못해 저장을 중단했어.');
+      file=cur;stamp=st;slots=latest.slots;
+      spare=driveRotationSpare(latest,cur.name);
+    }
+  }
   async function uploadDriveSlotLoRA(){
+    if(typeof window!=='undefined'&&window.__memoStorageLocked){setStatus('저장소 불러오기가 완료되지 않았거나 실패해서 Drive 저장을 막았어. 새로고침 후 다시 시도해줘.','err');return;}
+    if(loraDriveBusy||driveRestoreBusy){setStatus('현재 Drive 작업이 끝날 때까지 기다려줘.','loading');return;}
+    loraDriveBusy=true;
+    let commit,mainStarted=false;
     try{
       setStatus('Drive 저장 중... (이미지 분리 저장)','loading');
+      const cards=loraDriveSnapshot(state?.cards);
       if(typeof saveCardsToIndexedDBNow==='function') await saveCardsToIndexedDBNow();
-      else if(typeof save==='function') save();
+      else if(typeof save==='function'){const ok=await save();if(ok===false)throw new Error('로컬 저장에 실패했어.');}
 
-      const cards=(state&&Array.isArray(state.cards))?state.cards:[];
       const mainName=loraMainFileName();
 
-      // 기존 v2 메인 파일에서 이전 슬롯/이미지 참조를 읽어온다(있으면 변경분만 올린다).
-      let prevSlots=[];
+      // 기존 v2 메인 파일에서 이전 슬롯/이미지 참조를 읽어온다(읽기 실패 시 빈 배열 덮어쓰기 금지!).
+      let prevSlots=[],spare=null;
       const mainFile=await findDriveFileByName(mainName);
+      let targetMainFile=mainFile;
+      const origMainStamp=await driveMainStamp(targetMainFile);
       if(mainFile){
-        try{ const d=await readDriveFile(mainFile.id); prevSlots=Array.isArray(d.slots)?d.slots:[]; }catch(e){ prevSlots=[]; }
+        try{
+          const d=await readDriveFile(mainFile.id);
+          if(!d||typeof d!=='object'||!Array.isArray(d.slots)){
+            const ok=await driveConfirm('기존 LoRA Lab Drive 백업 형식을 읽을 수 없어.\n지금 내용으로 새로 덮어쓸까? 이전 슬롯은 사라져.');
+            if(!ok){setStatus('저장을 취소했어. 기존 Drive 백업은 그대로야.','err');return;}
+            prevSlots=[];
+          }else{
+            prevSlots=d.slots;
+            spare=driveRotationSpare(d,mainName);
+          }
+        }catch(e){
+          if(rgIsTransientOrAuthError(e)){
+            throw new Error('기존 Drive 백업을 읽지 못해 저장을 중단했어. 기존 백업은 그대로야: '+(e.message||e));
+          }
+          const ok=await driveConfirm('기존 LoRA Lab Drive 백업이 손상되어 읽을 수 없어.\n지금 내용으로 새로 덮어쓸까? 이전 슬롯은 사라져.');
+          if(!ok){setStatus('저장을 취소했어. 기존 Drive 백업은 그대로야.','err');return;}
+          prevSlots=[];
+        }
       }
       const prevRef={};
       const prevTop=prevSlots[0];
       if(prevTop && Array.isArray(prevTop.cards)){
-        prevTop.cards.forEach(c=>{ if(c&&c.id) prevRef[c.id]={imageFileId:c.imageFileId||'', sig:c.imageSig||''}; });
+        prevTop.cards.forEach(c=>{ if(c&&c.id) prevRef[c.id]={imageFileId:c.imageFileId||'', sig:c.imageSig||'', imageStamp:c.imageStamp||''}; });
       }
 
-      // 이미지 파일 목록을 한 번에 조회해둔다(카드별 검색 대신 이 맵을 참조 → 중복 생성 방지 + 속도).
+      // 이미지 파일 목록을 한 번에 조회해 실제 존재하는 파일 ID 집합을 확보한다.
+      // 목록 조회 실패 시 존재 여부를 추측하지 않고 안전하게 중단한다.
       setStatus('Drive 이미지 목록 확인 중...','loading');
-      let imgFileMap={};
-      try{ imgFileMap=await listDriveFilesByPrefix('lora_lab_img_'); }catch(e){ imgFileMap={}; }
+      let imgFileIds,map;
+      try{
+        map=await listDriveFilesByPrefix('lora_lab_img_');
+        imgFileIds=new Set(Object.values(map));
+      }catch(e){
+        throw new Error('Drive 이미지 파일 목록을 확인하지 못해 저장을 중단했어. 기존 백업은 그대로야: '+(e.message||e));
+      }
 
+      const imgStamps=map&&map.__stamps instanceof Map?map.__stamps:null;
       let uploaded=0, skipped=0, imgErrors=0, idx=0;
       const total=cards.length;
       const mainCards=[];
@@ -206,26 +411,44 @@
         meta.imageMeta=imgs.map(im=>({id:im.id,name:im.name,addedAt:im.addedAt}));
         meta.imagesStripped=true;
         meta.imageSig=sig;
+        delete meta.imageStamp;
 
         if(imgs.length===0){ meta.imageFileId=''; mainCards.push(meta); continue; }
 
         const prev=prevRef[card.id];
-        if(prev && prev.imageFileId && prev.sig===sig){
-          meta.imageFileId=prev.imageFileId; mainCards.push(meta); skipped++; continue;
+        const prevExists=!!(prev&&prev.imageFileId&&(!imgFileIds||imgFileIds.has(prev.imageFileId)));
+        const curImgStamp=(prevExists&&imgStamps&&imgStamps.get(prev.imageFileId))||'';
+        let reusable=false,reuseStamp='';
+        if(prevExists&&prev.sig===sig&&prev.imageStamp&&curImgStamp&&curImgStamp===prev.imageStamp){
+          reusable=true;reuseStamp=curImgStamp;
+        }else if(prevExists&&prev.sig===sig&&!prev.imageStamp){
+          try{
+            const imgData=await readDriveFile(prev.imageFileId);
+            if(imgData&&typeof imgData==='object'&&!Array.isArray(imgData)&&
+              (imgData.kind==null||imgData.kind==='lora-lab-card-images')&&
+              (imgData.cardId==null||String(imgData.cardId)===String(card.id))&&
+              Array.isArray(imgData.images)&&imgData.images.length===imgs.length&&
+              imgData.images.every(im=>im&&typeof im==='object'&&!Array.isArray(im)&&typeof im.dataUrl==='string'&&im.dataUrl.length>0)&&
+              loraCardImageSig({images:imgData.images})===sig&&
+              (!curImgStamp||await rgReadFileStamp(prev.imageFileId)===curImgStamp)){
+              reusable=true;reuseStamp=curImgStamp;
+            }
+          }catch(_){reusable=false;}
+        }
+        if(reusable){
+          meta.imageFileId=prev.imageFileId;
+          if(reuseStamp)meta.imageStamp=reuseStamp;
+          mainCards.push(meta);skipped++;continue;
         }
         try{
-          const imgName=loraImgFileName(card.id);
-          const existingId=(prev&&prev.imageFileId)||imgFileMap[imgName]||null;
+          // 변경된 이미지는 이전 슬롯의 이미지 파일을 덮어쓰지 않도록 새 불변 파일로 저장한다.
+          const imgName=loraImgFileName(card.id).replace(/\.json$/,'')+'_'+loraContentHash(sig)+'_'+Date.now().toString(36)+'.json';
           const imgPayload={version:1,kind:'lora-lab-card-images',cardId:card.id,images:imgs.map(im=>({id:im.id,name:im.name,dataUrl:im.dataUrl,addedAt:im.addedAt}))};
-          let written;
-          try{
-            written=await writeDriveFile(existingId, imgPayload, imgName);
-          }catch(inner){
-            // 재사용하려던 파일 ID가 유효하지 않으면(수동 삭제 등) 새로 생성해 재시도한다.
-            if(existingId) written=await writeDriveFile(null, imgPayload, imgName);
-            else throw inner;
-          }
-          if(written&&written.id) imgFileMap[imgName]=written.id;
+          const written=await writeDriveFile(null, imgPayload, imgName);
+          if(!written||!written.id) throw new Error('이미지 파일 ID 확인 실패');
+          if(imgFileIds) imgFileIds.add(written.id);
+          const newStamp=(typeof rgDriveFileStamp==='function'?rgDriveFileStamp(written):'')||'';
+          if(newStamp){meta.imageStamp=newStamp;if(imgStamps)imgStamps.set(written.id,newStamp);}
           meta.imageFileId=written.id; mainCards.push(meta); uploaded++;
         }catch(e){
           imgErrors++; meta.imageFileId=''; meta.imageUploadError=true; mainCards.push(meta);
@@ -241,76 +464,185 @@
 
       const maxSlots=getDriveSlotMax();
       const currentSlot={savedAt:nowIso(),device:deviceName(),app:appLabel(),cards:mainCards};
+      commit=await acquireDriveCommit();
+      let stamp;
+      ({file:targetMainFile,slots:prevSlots,stamp,spare}=await driveMergeBeforeWrite(()=>findDriveFileByName(mainName),targetMainFile,origMainStamp,prevSlots,maxSlots,spare));
+      const plan=await driveRotationTarget(mainName,targetMainFile,stamp,prevSlots,maxSlots,spare);
       const slots=[currentSlot, ...prevSlots].slice(0,maxSlots);
 
       const payload={version:2,kind:'lora-lab-drive-slots-split',appFile:mainName,updatedAt:nowIso(),slots};
+      if(plan.spare)payload.rotationSpare=plan.spare;
       const approx=byteSizeOfJson(payload);
       setStatus(`메인 파일 저장 중...\n메인 크기: ${formatBytes(approx)} (이미지 제외)\n이미지 파일: 신규/갱신 ${uploaded} · 재사용 ${skipped}`,'loading');
 
-      const writtenMain=await writeDriveFile(mainFile?mainFile.id:null, payload, mainName);
+      mainStarted=true;
+      const {written:writtenMain,rb,note}=await publishDriveSlots(commit,mainName,targetMainFile,plan,payload);
 
-      // read-back 검증: 메인을 다시 읽어 이미지 참조 수를 확인한다.
-      let verifyMsg='';
-      try{
-        const rb=await readDriveFile(writtenMain.id);
-        const rbCards=(rb.slots&&rb.slots[0]&&rb.slots[0].cards)||[];
-        const refCount=rbCards.filter(c=>c.imageFileId).length;
-        verifyMsg=`\n검증 OK · 이미지 참조 ${refCount}개 확인`;
-      }catch(e){
-        verifyMsg='\n⚠ 검증 재읽기는 실패했지만 저장 자체는 됐을 수 있어. 기존 백업은 그대로야.';
+      // read-back 검증: 메인을 다시 읽어 카드 수·이미지 참조 수가 기대값과 정확히 일치하는지 확인한다.
+      const expectedRefCount=mainCards.filter(c=>c.imageFileId).length;
+      const expectedCardCount=mainCards.length;
+      const rbCards=(rb&&Array.isArray(rb.slots)&&rb.slots[0]&&Array.isArray(rb.slots[0].cards))?rb.slots[0].cards:null;
+      if(!rbCards||rbCards.length!==expectedCardCount){
+        throw new Error(`저장 후 재검증 실패: 카드 수 불일치 (기대 ${expectedCardCount} · 확인 ${rbCards?rbCards.length:'없음'})`);
       }
+      const refCount=rbCards.filter(c=>c&&c.imageFileId).length;
+      if(refCount!==expectedRefCount){
+        throw new Error(`저장 후 재검증 실패: 이미지 참조 수 불일치 (기대 ${expectedRefCount} · 확인 ${refCount})`);
+      }
+      const verifyMsg=`\n검증 OK · 카드 ${rbCards.length}개 · 이미지 참조 ${refCount}개 일치`;
 
-      setStatus(`Drive 저장 완료! (분리 저장)\n메인: ${writtenMain.name}\n슬롯: ${slots.length}개 · 메인 ${formatBytes(approx)}${verifyMsg}`,'ok');
+      setStatus(`Drive 저장 완료! (분리 저장)\n메인: ${writtenMain.name}\n슬롯: ${slots.length}개 · 메인 ${formatBytes(approx)}${verifyMsg}${note}`,'ok');
       safeToast('☁️ Drive 분리 저장 완료');
     }catch(e){
-      setStatus('Drive 저장 실패: '+(e.message||e)+'\n(로컬 원본과 기존 백업은 안전해)','err');
+      setStatus('Drive 저장 실패: '+(e.message||e)+(mainStarted?'\n백업 목록에서 저장 결과를 확인해줘.':'\n기존 슬롯은 변경하지 않았어.'),'err');
+    }finally{
+      if(commit)await commit.release();
+      loraDriveBusy=false;
     }
   }
 
-  async function applyDriveStateLoRA(slot){
-    const cards=(slot&&Array.isArray(slot.cards))?slot.cards:[];
-    // 복원 전, 현재 로컬 카드에서 cardId -> {images, sig} 맵을 만든다.
-    // 슬롯 카드의 imageSig와 로컬 sig가 같으면 Drive에서 다시 받지 않고 로컬 이미지를 재사용한다.
-    const localMap={};
+  async function applyDriveStateLoRA(slot,opts){
+    try{if(typeof window!=='undefined')window.loraDriveRestoreBusy=true;}catch(_){}
+    try{
+    const startCardsRef=state.cards;
+    const fastHash64=str=>{
+      let h1=0x811c9dc5,h2=0x01000193;
+      for(let i=0;i<str.length;i++){
+        const c=str.charCodeAt(i);
+        h1=Math.imul(h1^c,0x01000193)>>>0;
+        h2=Math.imul(h2^((c<<3)^i),0x85ebca6b)>>>0;
+      }
+      return h1.toString(16).padStart(8,'0')+h2.toString(16).padStart(8,'0');
+    };
+    const digestList=list=>{
+      try{
+        const s=JSON.stringify(Array.isArray(list)?list:[],(k,v)=>typeof v==='string'&&v.length>256?'#s:'+v.length+':'+fastHash64(v):v);
+        return s.length+':'+fastHash64(s);
+      }catch(_){return '';}
+    };
+    const startCardsSig=digestList(state.cards);
+    const readLoraRevSafe=()=>{try{return typeof localStorage!=='undefined'?(localStorage.getItem(typeof LORA_REV_KEY==='string'?LORA_REV_KEY:'lora_lab_rev_v1')||''):'';}catch(_){return '';}};
+    const startRev=(opts&&Object.prototype.hasOwnProperty.call(opts,'expectedStartRev'))?opts.expectedStartRev:readLoraRevSafe();
+    if(readLoraRevSafe()!==startRev)throw new Error('Drive 복원 확인 중 다른 탭에서 LoRA 데이터가 변경돼 덮어쓰기를 중단했어. 새로고침 후 다시 확인해줘.');
+    const cards=(slot&&Array.isArray(slot.cards))?slot.cards:null;
+    if(!cards) throw new Error('LoRA Lab Drive 슬롯 형식이 올바르지 않아 복원을 중단했어.');
+    if(cards.some(c=>!c||typeof c!=='object'||Array.isArray(c))){
+      throw new Error('LoRA Lab Drive 슬롯에 손상된 카드 항목이 있어 복원을 중단했어.');
+    }
+    // 복원 전, 현재 로컬 카드에서 cardId -> {images, sig, rawMetadata} 맵과 파일명 기반 rawMetadata 백업 맵을 만든다.
+    // v2 내용 해시 시그니처가 정확히 일치할 때만 로컬 이미지를 재사용하고, Drive에 빠진 rawMetadata도 보존한다.
+    const localMap=Object.create(null);
+    const localRawByFile=Object.create(null);
+    const legacyCandidates=[];
     const curCards=(state&&Array.isArray(state.cards))?state.cards:[];
-    curCards.forEach(lc=>{ if(lc&&lc.id) localMap[lc.id]={images:Array.isArray(lc.images)?lc.images:[], sig:loraCardImageSig(lc)}; });
+    curCards.forEach(lc=>{
+      if(!lc||typeof lc!=='object')return;
+      const hasRaw=lc.rawMetadata&&typeof lc.rawMetadata==='object'&&Object.keys(lc.rawMetadata).length>0;
+      if(lc.id) localMap[lc.id]={images:Array.isArray(lc.images)?lc.images:[], sig:loraCardImageSig(lc), rawMetadata:hasRaw?lc.rawMetadata:null};
+      if(hasRaw&&lc.fileName){const fk=lc.fileName+'|'+(lc.fileSize||0);if(!localRawByFile[fk])localRawByFile[fk]=lc.rawMetadata;}
+    });
 
-    let missing=0, reused=0, fetched=0, idx=0;
+    let reused=0, fetched=0, idx=0;
     const total=cards.length;
     const rebuilt=[];
+    const isValidLoraImg=im=>!!(im&&typeof im==='object'&&!Array.isArray(im)&&typeof im.dataUrl==='string'&&im.dataUrl.length>0);
+    const hasInlineLoraCardVisual=c=>{
+      if(!c||typeof c!=='object')return false;
+      if(typeof c.representativeImage==='string'&&c.representativeImage.length>0)return true;
+      if(!Array.isArray(c.images))return false;
+      return c.images.some(im=>!!(im&&typeof im==='object'&&!Array.isArray(im)&&[im.dataUrl,im.src,im.url,im.thumb].some(v=>typeof v==='string'&&v.length>0)));
+    };
     for(const c of cards){
       idx++;
       const card=Object.assign({},c);
-      if(card.imagesStripped){
-        const local=localMap[card.id];
-        if(local && card.imageSig && local.sig===card.imageSig){
-          // 로컬에 동일 구성 이미지가 있음 → 다운로드 생략, 로컬 것 재사용
+      const local=localMap[card.id];
+      const hasIncomingRaw=card.rawMetadata&&typeof card.rawMetadata==='object'&&Object.keys(card.rawMetadata).length>0;
+      if(!hasIncomingRaw){
+        const localRaw=(local&&local.rawMetadata)||(card.fileName?localRawByFile[card.fileName+'|'+(card.fileSize||0)]:null);
+        if(localRaw) card.rawMetadata=localRaw;
+      }
+      const hasInlineCardImgs=hasInlineLoraCardVisual(card);
+      const sigHasImg=typeof card.imageSig==='string'&&card.imageSig.trim()!==''&&card.imageSig!=='v2:'&&card.imageSig!=='v1:';
+      if(card.imagesStripped||(!hasInlineCardImgs&&(card.imageFileId||card.imageHadVisual===true||card.imageUploadError===true||
+        (card.imageMeta!==undefined&&(!Array.isArray(card.imageMeta)||card.imageMeta.length>0))||sigHasImg))){
+        if(card.imageMeta!==undefined&&!Array.isArray(card.imageMeta))throw new Error('이미지 메타 형식이 올바르지 않아 복원을 중단했어: '+(c&&c.title||card.id||'카드'));
+        const expectedCount=Array.isArray(card.imageMeta)?card.imageMeta.length:null;
+        const localValid=!!(local&&Array.isArray(local.images)&&local.images.every(isValidLoraImg)&&(expectedCount===null||local.images.length===expectedCount)&&(!card.imageFileId||local.images.length>0));
+        if(!card.imageFileId){
+          const explicitlyEmpty=expectedCount===0||card.imageSig==='v2:'||card.imageSig==='v1:';
+          if((expectedCount!==null&&expectedCount>0)||sigHasImg||card.imageHadVisual===true||card.imageUploadError===true||!explicitlyEmpty)throw new Error('이미지 참조가 누락돼 있어 복원을 중단했어: '+(c&&c.title||card.id||'카드'));
+          card.images=[];
+        }else if(localValid && typeof card.imageSig==='string' && card.imageSig.startsWith('v2:') && local.sig===card.imageSig){
+          // 로컬에 내용·개수까지 동일한 유효 이미지가 있음 → 다운로드 생략, 로컬 것 재사용
           card.images=local.images; reused++;
           setStatus(`불러오는 중 (${idx}/${total})\n로컬 재사용 ${reused} · 다운로드 ${fetched}\n${(c&&c.title||'제목 없음').slice(0,40)}`,'loading');
-        }else if(card.imageFileId){
+        }else{
           setStatus(`이미지 불러오는 중 (${idx}/${total})\n로컬 재사용 ${reused} · 다운로드 ${fetched+1}\n${(c&&c.title||'제목 없음').slice(0,40)}`,'loading');
           try{
             const imgData=await readDriveFile(card.imageFileId);
-            card.images=Array.isArray(imgData.images)?imgData.images:[]; fetched++;
-          }catch(e){ card.images=[]; missing++; }
-        }else{
-          card.images=[];
+            if(!imgData||typeof imgData!=='object'||Array.isArray(imgData)||!Array.isArray(imgData.images)) throw new Error('이미지 파일 형식이 올바르지 않아');
+            if(imgData.kind!=null&&imgData.kind!=='lora-lab-card-images')throw new Error('LoRA 이미지 파일 종류가 일치하지 않아');
+            if(imgData.cardId!=null&&String(imgData.cardId)!==String(card.id)) throw new Error('다른 카드의 이미지 파일이 연결돼 있어');
+            if(!imgData.images.every(isValidLoraImg))throw new Error('이미지 파일 안에 손상된 항목이 포함되어 있어');
+            if(card.imageSig?.startsWith('v2:')){
+              if(!imgData.images.length||(expectedCount!==null&&imgData.images.length!==expectedCount))throw new Error('이미지 개수가 일치하지 않아');
+              if(loraCardImageSig(imgData)!==card.imageSig)throw new Error('이미지 내용 서명 검증에 실패했어');
+              card.images=imgData.images; fetched++;
+            }else if(loraLegacyMatches(card,imgData.images)){
+              card.images=imgData.images; fetched++;
+            }else if(localValid&&sigHasImg&&loraLegacyMatches(card,local.images)){
+              // 구버전은 같은 파일을 덮어쓰기도 했다. ID와 길이는 내용 일치의 보증이 아니다.
+              legacyCandidates.push(card.title||card.id);
+              card.images=local.images; reused++;
+            }else{
+              throw new Error('구형 슬롯의 이미지 ID·길이·개수가 실제 파일과 달라. 다른 슬롯이나 JSON 백업을 확인해줘.');
+            }
+          }catch(e){
+            throw new Error(`이미지 복원을 중단했어 (로컬 데이터는 아직 변경하지 않았어): ${(c&&c.title||card.id||'카드')} — ${(e&&e.message)||e}`);
+          }
         }
-        delete card.imageMeta; delete card.imagesStripped; delete card.imageSig; delete card.imageUploadError;
+        delete card.imageMeta; delete card.imagesStripped; delete card.imageSig; delete card.imageFileId; delete card.imageUploadError; delete card.imageStamp;
       }else if(!Array.isArray(card.images)){
         card.images=[];
       }
       rebuilt.push(card);
     }
-    state.cards = typeof normalizeCard==='function' ? rebuilt.map(normalizeCard) : rebuilt;
-    if(state.selected && typeof state.selected.clear==='function') state.selected.clear();
-    state.selectedId=state.cards[0]?.id||null;
-    if('selectMode' in state) state.selectMode=false;
-    if(typeof saveCardsToIndexedDBNow==='function') await saveCardsToIndexedDBNow();
-    else if(typeof save==='function') save();
-    if(typeof render==='function') render();
+    if(legacyCandidates.length){
+      const names=legacyCandidates.slice(0,5).join(', ')+(legacyCandidates.length>5?' 외':'');
+      if(!await driveConfirm('구형 Drive 이미지가 슬롯과 다른 카드 '+legacyCandidates.length+'개가 있어.\n'+names+
+        '\n로컬 이미지의 ID와 길이는 일치하지만 원본과 같은 내용인지는 확인할 수 없어. 이 카드에는 로컬 이미지를 사용해 복원할까?'))
+        throw new Error('복원을 취소했어. 로컬 데이터는 그대로야.');
+    }
+    if(state.cards!==startCardsRef||digestList(state.cards)!==startCardsSig||readLoraRevSafe()!==startRev)
+      throw new Error('Drive 복원 도중 로컬 LoRA 데이터가 변경돼 덮어쓰기를 중단했어. 변경 내용을 확인한 뒤 다시 복원해줘.');
+    const prevCards=state.cards;
+    const prevSelectedId=state.selectedId;
+    const prevSelectMode=state.selectMode;
+    try{
+      state.cards = dedupeLoraCardsForState(rebuilt);
+      if(state.selected && typeof state.selected.clear==='function') state.selected.clear();
+      state.selectedId=state.cards[0]?.id||null;
+      if('selectMode' in state) state.selectMode=false;
+      if(typeof saveCardsToIndexedDBNow==='function') await saveCardsToIndexedDBNow({force:true, expectedStartRev:startRev});
+      else if(typeof save==='function'){const ok=await save(true);if(ok===false)throw new Error('로컬 저장에 실패했어.');}
+      try{if(typeof window!=='undefined')window.loraDriveRestoreBusy=false;}catch(_){}
+    }catch(saveErr){
+      if(saveErr?.loraIdbCommitted){try{if(typeof render==='function')render();}catch(_){}throw saveErr;}
+      state.cards=prevCards;
+      state.selectedId=prevSelectedId;
+      if('selectMode' in state) state.selectMode=prevSelectMode;
+      try{ if(typeof render==='function') render(); }catch(_){}
+      throw saveErr;
+    }
+    try{ if(typeof render==='function') render(); }catch(renderErr){
+      console.error('LoRA Drive 복원 후 렌더 오류:',renderErr);
+      setStatus('Drive 복원 저장은 완료했지만 화면 갱신에 실패했어. 새로고침해줘: '+(renderErr.message||renderErr),'err');
+      return;
+    }
     if(reused||fetched) safeToast(`☁️ 복원: 로컬 재사용 ${reused} · 새로 받음 ${fetched}`);
-    if(missing>0) safeToast(`⚠ 이미지 파일 ${missing}개를 못 찾아 해당 카드는 이미지 없이 복원했어.`);
+    }finally{
+      try{if(typeof window!=='undefined')window.loraDriveRestoreBusy=false;}catch(_){}
+    }
   }
   // ===== /LoRA Lab 전용 =====
 
@@ -328,7 +660,18 @@
   // 이미지 세트 변경 감지용 시그니처(재업로드 스킵 판단). 대표 thumb 길이 + 보조별 id:길이.
   function rgItemImageSig(it){
     const subs=Array.isArray(it&&it.subs)?it.subs:[];
-    return 'm:'+((it&&it.thumb)?it.thumb.length:0)+'|'+subs.map(s=>((s&&s.id)||'')+':'+((s&&s.thumb)?s.thumb.length:0)).join('|');
+    const mainLen=(it&&typeof it.thumb==='string')?it.thumb.length:0;
+    return 'm:'+mainLen+'|'+subs.map(s=>((s&&s.id)||'')+':'+((s&&typeof s.thumb==='string')?s.thumb.length:0)).join('|');
+  }
+  async function rgLegacyItemImageSig(it){
+    const data=async x=>x&&typeof x.thumb==='string'&&x.thumb?x.thumb:
+      x&&(x.key||(typeof rgImgKey==='function'&&rgImgKey(x)))?await rgImgData(x):'';
+    const mainData=await data(it),parts=[];
+    for(const s of Array.isArray(it&&it.subs)?it.subs:[]){
+      const d=await data(s);
+      parts.push(((s&&s.id)||'')+':'+d.length);
+    }
+    return 'm:'+mainData.length+'|'+parts.join('|');
   }
   // 항목에서 이미지(dataUrl)를 뺀 메타 사본을 만든다. 보조는 껍데기(썸네일 제외)로 유지해
   // 이미지 파일이 유실돼도 파일명·크기·해시 등 재매칭 단서는 살아남는다.
@@ -349,13 +692,75 @@
   // ── 썸네일 저장소 연동 (Result Gallery 4단계) ──
   // 카드에 썸네일 글자가 없어도 갤러리의 썸네일 저장소 주소(thumbKey)가 있으면 '이미지 있음'으로 본다.
   // 주소 = 썸네일 글자의 SHA-256 이므로, 서명 계산에서는 주소를 해시 그대로 쓴다(서명 값이 바뀌지 않음).
-  function rgImgKey(img){return img&&!img.thumb&&typeof rgHasThumb==='function'&&rgHasThumb(img)?img.thumbKey:'';}
-  function rgImgPresent(img){return !!(img&&(img.thumb||rgImgKey(img)));}
-  // 업로드·비교 순간에만 썸네일 글자를 얻는다: 카드에 있으면 그대로, 없으면 저장소에서 읽음
+  function rgDeclaredThumbKey(img){const raw=img&&!rgIsDataUrl(img.thumb)&&typeof img.thumbKey==='string'?img.thumbKey.trim():'';return raw?(rgNormHex64(raw)||raw):'';}
+  function rgNormSubId(id){
+    if(typeof id==='string')return id.trim()?id:'';
+    if(typeof id==='number'&&Number.isFinite(id))return String(id);
+    return '';
+  }
+  function rgNormCardId(id){
+    if(typeof id==='string')return id.trim()?id:'';
+    if(typeof id==='number'&&Number.isFinite(id))return String(id);
+    return '';
+  }
+  function rgNormHex64(v){return typeof v==='string'&&/^[a-fA-F0-9]{64}$/.test(v)?v.toLowerCase():'';}
+  function rgHasRawHash(v){return v!=null&&v!==''&&!(typeof v==='string'&&!v.trim());}
+  function rgIsDataUrl(v){if(typeof v!=='string')return false;let i=v.indexOf(','),n=0,p=0;if(i<13||!/^data:image\/[a-z0-9][a-z0-9.+-]*(?:;[a-z0-9.+-]+=[^;,]+)*;base64$/i.test(v.slice(0,i)))return false;while(++i<v.length){const c=v.charCodeAt(i);if(c===32||c===9||c===10||c===13)continue;n++;if(c===61){if(++p>2)return false}else if(p||!(c>=65&&c<=90||c>=97&&c<=122||c>=48&&c<=57||c===43||c===47))return false}return n>=4&&n%4===0}
+  function rgHasInvalidInline(img){return !!(img&&img.thumb!=null&&img.thumb!==''&&!rgIsDataUrl(img.thumb));}
+  function rgHasImageConflict(img){
+    if(!img||typeof img!=='object')return false;
+    if(rgHasInvalidInline(img)||img.rgHashConflict||(img.thumbStripped!==undefined&&typeof img.thumbStripped!=='boolean'))return true;
+    const tk=rgNormHex64(img.thumbKey),rh=rgNormHex64(img.rgThumbHash);
+    if((rgHasRawHash(img.thumbKey)&&!tk)||(rgHasRawHash(img.rgThumbHash)&&!rh))return true;
+    return !!(tk&&rh&&tk!==rh);
+  }
+  async function rgAssertOneExpectedHash(obj,val,label){
+    const exp=[...new Set([obj?.thumbKey,obj?.rgThumbHash].map(rgNormHex64).filter(Boolean))];
+    if(exp.length>1)throw new Error(label+'의 이미지 검증 해시(thumbKey/rgThumbHash)가 서로 일치하지 않아 복원을 중단했어. 로컬 데이터는 아직 변경하지 않았어.');
+    if(exp.length!==1)return;
+    if(typeof val==='string'&&val){
+      const actual=rgNormHex64(await rgSha256(val));
+      if(actual!==exp[0])throw new Error(label+'가 카드의 기존 이미지 해시(thumbKey/rgThumbHash)와 일치하지 않아 복원을 중단했어. 로컬 데이터는 아직 변경하지 않았어.');
+      return;
+    }
+    if(val&&val.k){
+      if(rgNormHex64(val.k)!==exp[0])throw new Error(label+'의 저장소 해시가 카드의 기존 이미지 해시와 일치하지 않아 복원을 중단했어. 로컬 데이터는 아직 변경하지 않았어.');
+      return;
+    }
+    throw new Error(label+'의 기대 이미지 해시(thumbKey/rgThumbHash)가 선언돼 있지만 실제 이미지 데이터가 누락돼 복원을 중단했어. 로컬 데이터는 아직 변경하지 않았어.');
+  }
+  async function rgAssertCardExpectedHashes(targetItem,mainVal,subMap,preserveInline,fallbackSubKeys){
+    await rgAssertOneExpectedHash(targetItem,mainVal,'대표 이미지');
+    const subs=Array.isArray(targetItem?.subs)?targetItem.subs:[];
+    for(let si=0;si<subs.length;si++){
+      const s=subs[si];if(!s)continue;
+      const sid=rgNormSubId(s.id),mapped=sid&&subMap?subMap[sid]:'';
+      const inlineSub=preserveInline&&typeof s.thumb==='string'&&s.thumb?s.thumb:'';
+      const fallbackKey=Array.isArray(fallbackSubKeys)&&fallbackSubKeys[si]||'';
+      await rgAssertOneExpectedHash(s,inlineSub||mapped||fallbackKey,'보조 이미지');
+    }
+  }
+  function rgImgKey(img){
+    const normHash=typeof rgNormHex64==='function'?rgNormHex64:v=>typeof v==='string'&&/^[a-f0-9]{64}$/i.test(v)?v.toLowerCase():'';
+    const hasRaw=v=>v!=null&&v!==''&&!(typeof v==='string'&&!v.trim());
+    const conflict=typeof rgHasImageConflict==='function'?rgHasImageConflict:img=>{if(!img)return false;const tk=normHash(img.thumbKey),rh=normHash(img.rgThumbHash);return !!(img.rgHashConflict||(hasRaw(img.thumbKey)&&!tk)||(hasRaw(img.rgThumbHash)&&!rh)||(tk&&rh&&tk!==rh)||(img.thumbStripped!==undefined&&typeof img.thumbStripped!=='boolean'))};
+    return img&&(img.thumb==null||img.thumb==='')&&!conflict(img)&&typeof rgHasThumb==='function'&&rgHasThumb(img)?normHash(img.thumbKey):'';
+  }
+  function rgImgPresent(img){return !!(img&&(img.thumb!=null&&img.thumb!==''?rgIsDataUrl(img.thumb):rgImgKey(img)));}
+  // 업로드·비교 순간에만 썸네일 글자를 얻는다: 카드에 있으면 그대로, 없으면 저장소에서 읽고 SHA-256 해시 일치까지 확인
   async function rgImgData(x){
-    if(x&&x.thumb)return x.thumb;
-    const k=x&&(x.key||rgImgKey(x));
-    if(k&&typeof rgThumbData==='function')return await rgThumbData(k);
+    const isData=typeof rgIsDataUrl==='function'?rgIsDataUrl:v=>{if(typeof v!=='string')return false;const i=v.indexOf(','),b=v.slice(i+1).replace(/[\t\n\r ]+/g,'');return i>=13&&/^data:image\/[a-z0-9][a-z0-9.+-]*(?:;[a-z0-9.+-]+=[^;,]+)*;base64$/i.test(v.slice(0,i))&&b.length>=4&&b.length%4===0&&/^[a-z0-9+/]+={0,2}$/i.test(b)};
+    if(x&&x.thumb!=null&&x.thumb!=='')return isData(x.thumb)?x.thumb:'';
+    const normHash=typeof rgNormHex64==='function'?rgNormHex64:v=>typeof v==='string'&&/^[a-f0-9]{64}$/i.test(v)?v.toLowerCase():'';
+    const hasRaw=v=>v!=null&&v!==''&&!(typeof v==='string'&&!v.trim());
+    const conflict=typeof rgHasImageConflict==='function'?rgHasImageConflict:img=>{if(!img)return false;const tk=normHash(img.thumbKey),rh=normHash(img.rgThumbHash);return !!(img.rgHashConflict||(hasRaw(img.thumbKey)&&!tk)||(hasRaw(img.rgThumbHash)&&!rh)||(tk&&rh&&tk!==rh)||(img.thumbStripped!==undefined&&typeof img.thumbStripped!=='boolean'))};
+    if(!x||conflict(x))return '';
+    const k=normHash(x.key||(typeof rgImgKey==='function'?rgImgKey(x):typeof rgHasThumb==='function'&&rgHasThumb(x)?x.thumbKey:''));
+    if(k&&typeof rgThumbData==='function'){
+      const d=await rgThumbData(k);
+      if(!isData(d)||normHash(await rgSha256(d))!==k)return '';
+      return d;
+    }
     return '';
   }
   // SHA-256은 이미지별로 계산해 카드 전체 base64를 한 문자열로 합치지 않는다.
@@ -367,7 +772,7 @@
   async function rgImageHash(x){ // 썸네일 글자가 있으면 그 SHA-256, 없으면 주소(=같은 값), 둘 다 없으면 빈 문자열의 SHA-256
     if(x&&x.thumb)return await rgSha256(x.thumb);
     const k=x&&(x.key||rgImgKey(x));
-    return k||await rgSha256('');
+    return rgNormHex64(k)||k||await rgSha256('');
   }
   async function rgStrongImageSig(it){
     const hashes=[];
@@ -381,11 +786,18 @@
       ?JSON.stringify([String(file.version),file.md5Checksum,String(file.size)]):'';
   }
   async function rgSameImageContents(a,b){ // a: 로컬(글자 또는 주소), b: Drive 파일(글자)
+    if(!b||typeof b!=='object'||Array.isArray(b)||(Object.getPrototypeOf(b)!==null&&Object.getPrototypeOf(Object.getPrototypeOf(b))!==null))return false;
+    const isData=typeof rgIsDataUrl==='function'?rgIsDataUrl:v=>{if(typeof v!=='string')return false;const i=v.indexOf(','),b=v.slice(i+1).replace(/[\t\n\r ]+/g,'');return i>=13&&/^data:image\/[a-z0-9][a-z0-9.+-]*(?:;[a-z0-9.+-]+=[^;,]+)*;base64$/i.test(v.slice(0,i))&&b.length>=4&&b.length%4===0&&/^[a-z0-9+/]+={0,2}$/i.test(b)};
+    if('thumb' in b&&b.thumb!==undefined&&b.thumb!==''&&!isData(b.thumb))return false;
     if((await rgImgData(a))!==(b.thumb||''))return false;
+    if(b.subs!==undefined&&(!Array.isArray(b.subs)||!Array.from(b.subs).every(s=>s&&typeof s==='object'&&!Array.isArray(s)&&(!('id' in s)||s.id==null||typeof s.id==='string'||Number.isFinite(s.id))&&(!('thumb' in s)||s.thumb===undefined||s.thumb===''||isData(s.thumb)))))return false;
+    const seen=new Set(),sid=typeof rgNormSubId==='function'?rgNormSubId:id=>typeof id==='string'?(id.trim()?id:''):Number.isFinite(id)?String(id):'';
     const left=(a.subs||[]).filter(s=>s&&(s.thumb||s.key)),right=(b.subs||[]).filter(s=>s&&s.thumb);
     if(left.length!==right.length)return false;
     for(let i=0;i<left.length;i++){
-      if((left[i].id||'')!==(right[i].id||''))return false;
+      const id=sid(right[i].id);
+      if(!id||seen.has(id)||sid(left[i].id)!==id)return false;
+      seen.add(id);
       if((await rgImgData(left[i]))!==right[i].thumb)return false;
     }
     return true;
@@ -415,13 +827,13 @@
   }
 
   async function rgExistingImageIds(){
-    const ids=new Set();ids.stamps=new Map();let pageToken='';
+    const ids=new Set();ids.stamps=new Map();ids.names=new Map();let pageToken='';
     do{
-      const params=new URLSearchParams({spaces:'appDataFolder',fields:'nextPageToken,files(id,version,md5Checksum,size)',
+      const params=new URLSearchParams({spaces:'appDataFolder',fields:'nextPageToken,files(id,name,version,md5Checksum,size)',
         q:"name contains 'rg_img_' and 'appDataFolder' in parents and trashed=false",pageSize:'1000'});
       if(pageToken)params.set('pageToken',pageToken);
       const data=await (await driveFetch(DRIVE_API+'?'+params.toString())).json();
-      (data.files||[]).forEach(file=>{if(file.id){ids.add(file.id);const stamp=rgDriveFileStamp(file);if(stamp)ids.stamps.set(file.id,stamp);}});pageToken=data.nextPageToken||'';
+      (data.files||[]).forEach(file=>{if(file.id){ids.add(file.id);if(typeof file.name==='string'&&file.name)ids.names.set(file.id,file.name);const stamp=rgDriveFileStamp(file);if(stamp)ids.stamps.set(file.id,stamp);}});pageToken=data.nextPageToken||'';
     }while(pageToken);
     return ids;
   }
@@ -432,7 +844,18 @@
   const RG_NET_RETRY_DELAYS=[2000,5000,10000];
   let rgNetStats=null; // 저장 1회 동안의 재시도 기록 {retries,lastRetry,lastFailed}
   function rgIsNetError(e){
-    return !!e&&e instanceof TypeError&&/failed to fetch|network ?error|networkerror|load failed|err_/i.test(String(e.message||''));
+    return !!e&&e instanceof TypeError&&/failed to fetch|fetch failed|terminated|aborted|socket|econn|etimedout|enotfound|network ?error|networkerror|load failed|err_|body stream|stream/i.test(String(e.message||''));
+  }
+  // 일시적 서버/인증/네트워크 오류는 '슬롯 손상(broken)'으로 오판하지 않도록 별도 분류한다.
+  function rgIsTransientOrAuthError(e){
+    if(rgIsNetError(e))return true;
+    if(e&&e.name==='AbortError')return true;
+    if(e instanceof TypeError&&!/cannot read|is not a function|is not iterable|undefined|null/i.test(String(e.message||'')))return true;
+    const st=Number(e&&e.status);
+    if(st===401||st===403||st===408||st===429||(st>=500&&st<600))return true;
+    const msg=String((e&&e.message)||'');
+    if(/인증이 만료|rate limit|quota|too many requests|service unavailable|internal error|backend error|50[0-4]|429|401|403/i.test(msg))return true;
+    return false;
   }
   async function rgNetRetry(label,fn){
     for(let attempt=0;;attempt++){
@@ -456,16 +879,53 @@
     const meta=await (await driveFetch(DRIVE_API+'/'+encodeURIComponent(f.id)+'?'+params.toString())).json();
     return meta&&meta.id===f.id?meta:null;
   }
-  async function rgNetRetryCreate(label,name,create){
+  async function rgFindCreatedFiles(name){
+    if(typeof listDriveFilesByName==='function')return await listDriveFilesByName(name);
+    const one=await findDriveFileByName(name);
+    return one?.id?[one]:[];
+  }
+  async function rgNetRetryCreate(label,name,create,existing,verify){
     return await rgNetRetry(label,async attempt=>{
-      if(attempt>0){const found=await rgFindCreatedFile(name);if(found)return found;}
+      if(attempt>0){
+        const multi=typeof rgFindCreatedFiles==='function';
+        const cands=multi?await rgFindCreatedFiles(name):
+          typeof rgFindCreatedFile==='function'?[await rgFindCreatedFile(name)]:[];
+        for(const cand of cands){
+          if(!cand?.id||existing?.has(cand.id))continue;
+          let meta=cand;
+          if(typeof driveFetch==='function'&&typeof DRIVE_API!=='undefined'&&typeof URLSearchParams==='function'){
+            const params=new URLSearchParams({fields:'id,name,modifiedTime,version,md5Checksum,size'});
+            meta=await (await driveFetch(DRIVE_API+'/'+encodeURIComponent(cand.id)+'?'+params.toString())).json();
+          }else if(multi)continue;
+          if(!meta||meta.id!==cand.id)continue;
+          if(typeof verify==='function'&&!(await verify(meta)))continue;
+          return meta;
+        }
+      }
       return await create();
     });
   }
-  // 메인·슬롯·색인 쓰기: 기존 파일(PATCH)은 같은 내용을 다시 보내도 안전하고, 새 파일(POST)은 이름으로 먼저 찾는다.
-  async function rgWriteMainBlobRetry(label,fileId,blob,name){
-    if(fileId)return await rgNetRetry(label,()=>rgWriteMainBlob(fileId,blob,name));
-    return await rgNetRetryCreate(label,name,()=>rgWriteMainBlob(null,blob,name));
+  // 메인·슬롯·색인 쓰기: 재시도(attempt>0) 전 beforeRetry로 타 기기 동시 변경 여부를 재확인한다.
+  async function rgWriteMainBlobRetry(label,fileId,blob,name,beforeRetry){
+    if(fileId){
+      return await rgNetRetry(label,async attempt=>{
+        if(attempt>0&&typeof beforeRetry==='function'){
+          const alreadyDone=await beforeRetry();
+          if(alreadyDone)return alreadyDone;
+        }
+        return await rgWriteMainBlob(fileId,blob,name);
+      });
+    }
+    return await rgNetRetry(label,async attempt=>{
+      if(attempt>0&&typeof beforeRetry==='function'){
+        const alreadyDone=await beforeRetry();
+        if(alreadyDone)return alreadyDone;
+      }else if(attempt>0){
+        const found=await rgFindCreatedFile(name);
+        if(found)return found;
+      }
+      return await rgWriteMainBlob(null,blob,name);
+    });
   }
 
   // Read-only preflight: inspect presence/flags, never hash, restore, or remove images.
@@ -528,16 +988,48 @@
     const res=await driveFetch(`${DRIVE_API}/${fileId}?alt=media`);
     if(!res.body||typeof res.body.getReader!=='function')throw new Error('이 환경에서는 Drive 백업을 나눠 읽을 수 없어.');
     const reader=res.body.getReader();
-    const dec=new TextDecoder('utf-8');
+    const dec=new TextDecoder('utf-8',{ignoreBOM:true,fatal:true});
+    const parseNoDupJson=text=>{
+      const val=JSON.parse(text);
+      const st=[];
+      let i=0,n=text.length;
+      while(i<n){
+        const c=text.charCodeAt(i);
+        if(c===32||c===9||c===10||c===13){i++;continue;}
+        if(c===34){
+          const s=i++;
+          let q=text.indexOf('"',i),b=text.indexOf('\\',i);
+          while(b!==-1&&(q===-1||b<q)){i=b+2;q=text.indexOf('"',i);b=text.indexOf('\\',i);}
+          i=q;
+          const top=st[st.length-1];
+          if(top&&top.t===1&&top.k){
+            const key=JSON.parse(text.slice(s,i+1));
+            if(key.indexOf('\uFEFF')!==-1||top.seen.has(key))throw bad();
+            top.seen.add(key);
+          }
+          i++;continue;
+        }
+        if(c===123)st.push({t:1,k:true,seen:new Set()});
+        else if(c===91)st.push({t:0});
+        else if(c===125||c===93)st.pop();
+        else if(c===58){const top=st[st.length-1];if(top&&top.t===1)top.k=false;}
+        else if(c===44){const top=st[st.length-1];if(top&&top.t===1)top.k=true;}
+        i++;
+      }
+      return val;
+    };
+    const KEY_MAX=4096;
     const Q=34,BS=92,LB=123,RB=125,LS=91,RS=93,CO=58,CM=44;
     const stack=[],slots=[];
-    let inStr=false,esc=false,keyBuf=null,read=0,header=null,slotIndex=-1,itemIndex=0,lastProg=0;
+    let inStr=false,esc=false,keyBuf=null,read=0,header=null,slotIndex=-1,itemIndex=0,lastProg=0,rootClosed=false;
+    let bomIdx=0;
     let rootRec=null,slotRec=null,itemRec=null;
     const newRec=()=>({parts:[],start:-1,on:false});
     const recOn=(r,i)=>{r.on=true;r.start=i;};
     const recOff=(r,chunk,i)=>{r.parts.push(chunk.slice(r.start,i+1));r.on=false;r.start=-1;};
-    const recText=r=>{let n=0;for(const p of r.parts)n+=p.length;const u=new Uint8Array(n);let o=0;for(const p of r.parts){u.set(p,o);o+=p.length;}return dec.decode(u);};
-    const bad=()=>new Error('백업 파일 구조가 예상과 달라 읽기를 멈췄어.');
+    const recText=r=>{let n=0;for(const p of r.parts)n+=p.length;const u=new Uint8Array(n);let o=0;for(const p of r.parts){u.set(p,o);o+=p.length;}try{return dec.decode(u);}catch(_){throw bad();}};
+    const bad=()=>{const e=new Error('백업 파일 구조가 예상과 달라 읽기를 멈췄어.');e.rgSlotCorrupt=true;return e;};
+    const isWs=c=>c===32||c===9||c===10||c===13;
     try{
       for(;;){
         const {done,value:chunk}=await reader.read();
@@ -545,91 +1037,249 @@
         read+=chunk.length;
         for(let i=0;i<chunk.length;i++){
           const c=chunk[i];
+          if(bomIdx>=0){
+            if(bomIdx===0&&c===0xEF){bomIdx=1;continue;}
+            if(bomIdx===1){if(c===0xBB){bomIdx=2;continue;}throw bad();}
+            if(bomIdx===2){if(c===0xBF){bomIdx=-1;continue;}throw bad();}
+            bomIdx=-1;
+          }
           if(inStr){
-            if(esc){esc=false;if(keyBuf&&keyBuf.length<64)keyBuf.push(c);}
-            else if(c===BS){esc=true;if(keyBuf&&keyBuf.length<64)keyBuf.push(c);}
-            else if(c===Q){inStr=false;if(keyBuf){stack[stack.length-1].key=keyBuf.length<64?dec.decode(new Uint8Array(keyBuf)):'';keyBuf=null;}}
-            else if(keyBuf&&keyBuf.length<64)keyBuf.push(c);
+            if(keyBuf&&(esc||c!==Q)){
+              if(keyBuf.length>=KEY_MAX)throw bad();
+              keyBuf.push(c);
+            }
+            if(esc)esc=false;
+            else if(c===BS)esc=true;
+            else if(c===Q){
+              inStr=false;
+              if(keyBuf){
+                const curFrame=stack[stack.length-1];
+                let decodedKey;
+                try{decodedKey=JSON.parse('"'+dec.decode(new Uint8Array(keyBuf))+'"');}catch(_){throw bad();}
+                if(decodedKey.indexOf('\uFEFF')!==-1)throw bad();
+                curFrame.key=decodedKey;keyBuf=null;
+                if(curFrame.seenKeys){
+                  if(curFrame.seenKeys.has(decodedKey))throw bad();
+                  curFrame.seenKeys.add(decodedKey);
+                }
+              }
+            }
             continue;
           }
-          if(c===Q){inStr=true;const top=stack[stack.length-1];if(top&&top.t==='o'&&top.expectKey)keyBuf=[];continue;}
-          if(c===CO){const top=stack[stack.length-1];if(top&&top.t==='o')top.expectKey=false;continue;}
-          if(c===CM){const top=stack[stack.length-1];if(top&&top.t==='o'){top.expectKey=true;top.key='';}continue;}
+          if(rootClosed){
+            if(!isWs(c))throw bad();
+            continue;
+          }
+          const topNow=stack[stack.length-1];
+          if(!topNow){
+            if(isWs(c))continue;
+            if(c!==LB)throw bad();
+          }
+          const inObjArray=!!(topNow&&(topNow.role==='items'||topNow.role==='slots'));
+          const expectingItemsArray=!!(topNow&&!topNow.expectKey&&topNow.key==='items'&&(topNow.role==='slot'||(opt.v3&&topNow.role==='root')));
+          const expectingSlotsArray=!!(topNow&&!topNow.expectKey&&topNow.key==='slots'&&!opt.v3&&topNow.role==='root');
+          if(c===Q){
+            if(inObjArray||expectingItemsArray||expectingSlotsArray)throw bad();
+            inStr=true;
+            if(topNow&&topNow.t==='o'&&topNow.expectKey&&(topNow.role==='root'||topNow.role==='slot'))keyBuf=[];
+            continue;
+          }
+          if(c===CO){
+            if(inObjArray)throw bad();
+            if(topNow&&topNow.t==='o')topNow.expectKey=false;
+            continue;
+          }
+          if(c===CM){
+            if(inObjArray){
+              if(topNow.expect!=='commaOrEnd')throw bad();
+              topNow.expect='val';
+              continue;
+            }
+            if(topNow&&topNow.t==='o'){topNow.expectKey=true;topNow.key='';}
+            continue;
+          }
           if(c===LB||c===LS){
-            const parent=stack[stack.length-1];let role='';
+            const parent=topNow;let role='';
             if(!parent){if(c!==LB)throw bad();role='root';}
-            else if(parent.role==='root'&&c===LS&&parent.key==='slots')role='slots';
-            else if(parent.role==='slots'&&c===LB)role='slot';
-            else if(parent.role==='slot'&&c===LS&&parent.key==='items')role='items';
-            else if(opt.v3&&parent.role==='root'&&c===LS&&parent.key==='items')role='items';
-            else if(parent.role==='items'&&c===LB)role='item';
-            stack.push({t:c===LB?'o':'a',role,key:'',expectKey:c===LB});
+            else if(expectingItemsArray){
+              if(c!==LS||parent.sawItems)throw bad(); // items 비배열 및 중복 키 거부
+              parent.sawItems=true;
+              role='items';
+            }
+            else if(expectingSlotsArray){
+              if(c!==LS||parent.sawSlots)throw bad(); // v2 slots 비배열 및 중복 키 거부
+              parent.sawSlots=true;
+              role='slots';
+            }
+            else if(parent.role==='slots'){if(c!==LB||parent.expect==='commaOrEnd')throw bad();role='slot';}
+            else if(parent.role==='items'){if(c!==LB||parent.expect==='commaOrEnd')throw bad();role='item';}
+            const frame={t:c===LB?'o':'a',role,key:'',expectKey:c===LB,sawItems:false,sawSlots:false,seenKeys:(role==='root'||role==='slot')?new Set():null};
+            if(role==='items'||role==='slots')frame.expect='valOrEnd';
+            stack.push(frame);
             if(role==='root'){rootRec=newRec();recOn(rootRec,i);}
             else if(role==='slots')recOff(rootRec,chunk,i);
             else if(role==='slot'){slotIndex++;itemIndex=0;slotRec=newRec();recOn(slotRec,i);}
             else if(role==='items'){if(opt.v3){recOff(rootRec,chunk,i);slotIndex=0;itemIndex=0;}else recOff(slotRec,chunk,i);}
-            else if(role==='item'&&opt.onItem&&(!opt.itemFilter||opt.itemFilter(slotIndex))){itemRec=newRec();recOn(itemRec,i);}
+            else if(role==='item'){itemRec=newRec();recOn(itemRec,i);}
             continue;
           }
           if(c===RB||c===RS){
             const top=stack.pop();
             if(!top)throw bad();
+            if((c===RB&&top.t!=='o')||(c===RS&&top.t!=='a'))throw bad();
             if(top.role==='item'){
-              if(itemRec){recOff(itemRec,chunk,i);const item=JSON.parse(recText(itemRec));itemRec=null;await opt.onItem(item,slotIndex,itemIndex);}
+              if(itemRec){recOff(itemRec,chunk,i);const item=parseNoDupJson(recText(itemRec));itemRec=null;if(!item||typeof item!=='object'||Array.isArray(item))throw bad();if(opt.onItem&&(!opt.itemFilter||opt.itemFilter(slotIndex)))await opt.onItem(item,slotIndex,itemIndex);}
               itemIndex++;
-            }else if(top.role==='items')recOn(opt.v3?rootRec:slotRec,i);
-            else if(top.role==='slot'){
-              recOff(slotRec,chunk,i);const meta=JSON.parse(recText(slotRec));slotRec=null;
+              const par=stack[stack.length-1];if(par&&par.role==='items')par.expect='commaOrEnd';
+            }else if(top.role==='items'){
+              if(top.expect==='val')throw bad();
+              recOn(opt.v3?rootRec:slotRec,i);
+            }else if(top.role==='slot'){
+              if(!top.sawItems)throw bad(); // items 누락 슬롯 거부
+              recOff(slotRec,chunk,i);const meta=parseNoDupJson(recText(slotRec));slotRec=null;
               slots.push({meta,count:itemIndex});
               if(opt.onSlotEnd)await opt.onSlotEnd(meta,slotIndex,itemIndex);
+              const par=stack[stack.length-1];if(par&&par.role==='slots')par.expect='commaOrEnd';
+            }else if(top.role==='slots'){
+              if(top.expect==='val')throw bad();
+              recOn(rootRec,i);
+            }else if(top.role==='root'){
+              if(opt.v3&&!top.sawItems)throw bad();
+              if(!opt.v3&&!top.sawSlots)throw bad();
+              recOff(rootRec,chunk,i);header=parseNoDupJson(recText(rootRec));rootRec=null;rootClosed=true;
+              if(opt.v3)slots.push({meta:header,count:itemIndex});
             }
-            else if(top.role==='slots')recOn(rootRec,i);
-            else if(top.role==='root'){recOff(rootRec,chunk,i);header=JSON.parse(recText(rootRec));rootRec=null;if(opt.v3)slots.push({meta:header,count:itemIndex});}
+            continue;
           }
+          if((inObjArray||expectingItemsArray||expectingSlotsArray)&&!isWs(c))throw bad();
         }
         for(const r of [rootRec,slotRec,itemRec])if(r&&r.on){r.parts.push(chunk.slice(r.start));r.start=0;}
         if(opt.onProgress){const now=Date.now();if(now-lastProg>300){lastProg=now;opt.onProgress(read);}}
       }
     }finally{try{reader.cancel().catch(()=>{});}catch(_){}}
-    if(!header||stack.length||inStr)throw new Error('백업 파일이 끝까지 온전하지 않아 읽기를 멈췄어.');
+    if(!header||stack.length||inStr){const ce=new Error('백업 파일이 끝까지 온전하지 않아 읽기를 멈췄어.');ce.rgSlotCorrupt=true;throw ce;}
     if(opt.onProgress)opt.onProgress(read);
     return {header,slots,bytes:read};
   }
   // ── Drive v3: 색인 + 슬롯 파일 A/B/C/D 4개 순환 ──
   // 색인이 커밋 지점. 슬롯을 쓰고 검증한 뒤에만 색인을 바꾼다. 순서는 글자가 아니라 세대 번호로 판단한다.
   const RG_V3_SLOTS=['A','B','C','D'];
+  const RG_IMG_PAYLOAD_FMT_VER=4;
   function rgV3Base(){const n=rgMainFileName();return n.endsWith('_drive_v2.json')?n.slice(0,-'_drive_v2.json'.length):n.replace(/\.json$/,'');}
   function rgV3IndexName(){return rgV3Base()+'_drive_v3_index.json';}
   function rgV3IndexBackupName(){return rgV3Base()+'_drive_v3_index_backup.json';}
   function rgV3SlotName(letter){return rgV3Base()+'_drive_v3_slot_'+letter+'.json';}
-  function rgV3ValidIndex(d){return !!(d&&d.kind==='result-gallery-drive-v3-index'&&d.slots&&typeof d.slots==='object');}
+  function rgIsValidV3Gen(g){return typeof g==='number'&&Number.isSafeInteger(g)&&g>=1&&g<Number.MAX_SAFE_INTEGER;}
+  function rgV3ValidIndex(d){
+    const obj=x=>x!==null&&typeof x==='object'&&!Array.isArray(x);
+    const text=x=>typeof x==='string'&&x.trim().length>0;
+    return obj(d)&&d.kind==='result-gallery-drive-v3-index'&&d.version===3&&obj(d.slots)&&
+      (d.latest===undefined||d.latest===null||(typeof d.latest==='string'&&RG_V3_SLOTS.includes(d.latest)))&&
+      (d.ref===undefined||Array.isArray(d.ref))&&(d.collections===undefined||Array.isArray(d.collections))&&
+      Object.keys(d.slots).every(k=>{
+        const e=d.slots[k];
+        return e===null||e===undefined||(obj(e)&&text(e.fileId)&&
+          typeof e.generation==='number'&&Number.isSafeInteger(e.generation)&&e.generation>=1&&e.generation<Number.MAX_SAFE_INTEGER&&
+          typeof e.itemCount==='number'&&Number.isInteger(e.itemCount)&&e.itemCount>=0&&
+          (e.collections===undefined||Array.isArray(e.collections))&&
+          (e.bytes===undefined||(typeof e.bytes==='number'&&Number.isFinite(e.bytes)&&e.bytes>=0))&&
+          (e.stamp===undefined||text(e.stamp)));
+      });
+  }
   // 네트워크 끊김으로 확인하지 못한 것은 '손상'으로 판정하지 않고 멈춘다(엉뚱한 슬롯을 덮어쓰지 않게).
   function rgV3NetUnknown(what,e){
     const err=new Error(what+' 네트워크 문제로 확인하지 못했어. 백업은 그대로야. 잠시 뒤 다시 시도해줘. ('+((e&&e.message)||e)+')');
     err.rgNetUnknown=true;return err;
   }
+  const listSlotFiles=async name=>{
+    if(typeof listDriveFilesByName==='function')return await listDriveFilesByName(name);
+    const f=await findDriveFileByName(name);
+    return f?.id?[f]:[];
+  };
+  async function rgIsSlotIdReferenced(slotId){
+    if(!slotId)return false;
+    for(const name of [rgV3IndexName(),rgV3IndexBackupName()]){
+      try{
+        const files=await listSlotFiles(name);
+        for(const f of files){
+          if(!f?.id)continue;
+          const d=await readDriveFile(f.id);
+          if(!rgV3ValidIndex(d)||RG_V3_SLOTS.some(L=>d.slots?.[L]?.fileId===slotId))return true;
+        }
+      }catch(_){return true;}
+    }
+    return false;
+  }
   async function rgV3Load(){
-    const out={index:null,indexFile:null,backupFile:null,indexStamp:'',fromBackup:false,slotStates:{}};
+    const out={index:null,indexFile:null,backupFile:null,indexStamp:'',backupStamp:'',fromBackup:false,slotStates:{},slotObservedIds:{},slotObservedAllIds:{},slotObservedStamps:{}};
     out.indexFile=await findDriveFileByName(rgV3IndexName());
     out.backupFile=await findDriveFileByName(rgV3IndexBackupName());
-    if(!out.indexFile&&!out.backupFile)return out;
+    
+    let mainIndex=null,backupIndex=null;
     if(out.indexFile){
-      out.indexStamp=await rgReadFileStamp(out.indexFile.id);
-      try{const d=await rgNetRetry('본 색인 읽기',()=>readDriveFile(out.indexFile.id));if(rgV3ValidIndex(d))out.index=d;}catch(e){if(rgIsNetError(e))throw rgV3NetUnknown('Drive 본 색인을',e);}
+      try{
+        out.indexStamp=await rgNetRetry('본 색인 상태 확인',()=>rgReadFileStamp(out.indexFile.id));
+      }catch(e){
+        if(rgIsTransientOrAuthError(e))throw rgV3NetUnknown('Drive 본 색인 상태를',e);
+        out.indexStamp='';
+      }
+      try{const d=await rgNetRetry('본 색인 읽기',()=>readDriveFile(out.indexFile.id));if(rgV3ValidIndex(d))mainIndex=d;}catch(e){if(rgIsTransientOrAuthError(e))throw rgV3NetUnknown('Drive 본 색인을',e);}
     }
-    if(!out.index&&out.backupFile){
-      try{const d=await rgNetRetry('예비 색인 읽기',()=>readDriveFile(out.backupFile.id));if(rgV3ValidIndex(d)){out.index=d;out.fromBackup=true;}}catch(e){if(rgIsNetError(e))throw rgV3NetUnknown('Drive 예비 색인을',e);}
+    if(out.backupFile){
+      try{
+        out.backupStamp=await rgNetRetry('예비 색인 상태 확인',()=>rgReadFileStamp(out.backupFile.id));
+      }catch(e){
+        if(rgIsTransientOrAuthError(e))throw rgV3NetUnknown('Drive 예비 색인 상태를',e);
+        out.backupStamp='';
+      }
     }
-    if(!out.index)throw new Error('Drive 백업 색인을 읽을 수 없어. 기존 백업을 덮어쓰지 않고 중단했어. 불러오기에서 "색인 재구성"을 눌러줘.');
+    if(out.backupFile){
+      try{const d=await rgNetRetry('예비 색인 읽기',()=>readDriveFile(out.backupFile.id));if(rgV3ValidIndex(d))backupIndex=d;}catch(e){if(rgIsTransientOrAuthError(e))throw rgV3NetUnknown('Drive 예비 색인을',e);}
+    }
+    const idxGen=mainIndex?rgV3MaxGeneration({index:mainIndex}):-1;
+    const bakGen=backupIndex?rgV3MaxGeneration({index:backupIndex}):-1;
+    if(bakGen>idxGen){out.index=backupIndex;out.fromBackup=true;}
+    else if(mainIndex){out.index=mainIndex;out.fromBackup=false;}
+    if(!out.index&&(out.indexFile||out.backupFile))throw new Error('Drive 백업 색인을 읽을 수 없어. 기존 백업을 덮어쓰지 않고 중단했어. 불러오기에서 "색인 재구성"을 눌러줘.');
     for(const L of RG_V3_SLOTS){
-      const e=out.index.slots[L];
-      if(!e||!e.fileId){out.slotStates[L]='empty';continue;}
-      let st='';try{st=await rgNetRetry('슬롯 '+L+' 상태 확인',()=>rgReadFileStamp(e.fileId));}catch(err){if(rgIsNetError(err))throw rgV3NetUnknown('Drive 슬롯 '+L+' 상태를',err);st='';}
-      out.slotStates[L]=(st&&st===e.stamp)?'ok':'broken';
+      const e=out.index?.slots[L];
+      if(!e||!e.fileId){
+        const ofs=await rgNetRetry('슬롯 '+L+' 확인',()=>listSlotFiles(rgV3SlotName(L)));
+        const allIds=ofs.map(f=>f.id);
+        out.slotObservedAllIds[L]=allIds;
+        const orphanId=allIds[0]||'';
+        const orphanSt=orphanId?await rgNetRetry('슬롯 '+L+' 상태 확인',()=>rgReadFileStamp(orphanId)):'';
+        out.slotStates[L]=allIds.length?'orphan':'empty';
+        out.slotObservedIds[L]=orphanId;
+        out.slotObservedStamps[L]=orphanSt;
+        continue;
+      }
+      let st='', foundId=e.fileId;
+      try{st=await rgNetRetry('슬롯 '+L+' 상태 확인',()=>rgReadFileStamp(e.fileId));}
+      catch(err){
+        if(rgIsTransientOrAuthError(err))throw rgV3NetUnknown('Drive 슬롯 '+L+' 상태를',err);
+        st=''; foundId='';
+      }
+      if(st&&st===e.stamp){
+        out.slotObservedAllIds[L]=[foundId];
+      }else{
+        const files=await rgNetRetry('슬롯 '+L+' 재확인',()=>listSlotFiles(rgV3SlotName(L)));
+        const ids=files.map(f=>f.id);
+        if(foundId&&!ids.includes(foundId))ids.push(foundId);
+        out.slotObservedAllIds[L]=ids;
+        if(!foundId&&ids.length){
+          foundId=ids[0];
+          st=await rgNetRetry('슬롯 '+L+' 상태 확인',()=>rgReadFileStamp(foundId));
+        }
+      }
+      out.slotObservedIds[L]=foundId;
+      out.slotObservedStamps[L]=st;
+      out.slotStates[L]=(st&&foundId===e.fileId&&st===e.stamp)?'ok':'broken';
     }
+    out.hasOrphanSlots=RG_V3_SLOTS.some(L=>out.slotStates[L]==='orphan');
     return out;
   }
-  function rgV3MaxGeneration(v3){let g=0;for(const L of RG_V3_SLOTS){const e=v3.index?.slots?.[L];if(e&&Number(e.generation)>g)g=Number(e.generation);}return g;}
+  function rgV3MaxGeneration(v3){let g=0;for(const L of RG_V3_SLOTS){const e=v3.index?.slots?.[L];if(e&&rgIsValidV3Gen(e.generation)&&e.generation>g)g=e.generation;}return g;}
   function rgV3LatestValid(v3){
     let best=null;
     for(const L of RG_V3_SLOTS){const e=v3.index?.slots?.[L];if(e&&v3.slotStates[L]==='ok'&&(!best||Number(e.generation)>Number(best.entry.generation)))best={letter:L,entry:e};}
@@ -639,6 +1289,7 @@
     if(!v3.index)return 'A';
     const empty=RG_V3_SLOTS.find(L=>v3.slotStates[L]==='empty');if(empty)return empty;
     const broken=RG_V3_SLOTS.find(L=>v3.slotStates[L]==='broken');if(broken)return broken;
+    const orphan=RG_V3_SLOTS.find(L=>v3.slotStates[L]==='orphan');if(orphan)return orphan;
     let pick=RG_V3_SLOTS[0];
     for(const L of RG_V3_SLOTS)if(Number(v3.index.slots[L].generation)<Number(v3.index.slots[pick].generation))pick=L;
     return pick;
@@ -646,7 +1297,19 @@
   async function rgV3CheckUnchanged(v3){
     const f=await findDriveFileByName(rgV3IndexName());
     if((f?.id||null)!==(v3.indexFile?.id||null))throw new Error('저장 중 Drive 백업 색인이 바뀌었어. 다시 저장해줘.');
-    if(f&&await rgReadFileStamp(f.id)!==v3.indexStamp)throw new Error('다른 저장 작업이 백업 색인을 변경했어. 다시 저장해줘.');
+    if(f){
+      const curSt=await rgReadFileStamp(f.id);
+      if(!curSt||curSt!==v3.indexStamp)throw new Error('다른 저장 작업이 백업 색인을 변경했거나 검증 정보를 받지 못했어. 다시 저장해줘.');
+    }
+    await rgV3CheckBackupUnchanged(v3);
+  }
+  async function rgV3CheckBackupUnchanged(v3){
+    const f=await findDriveFileByName(rgV3IndexBackupName());
+    if((f?.id||null)!==(v3.backupFile?.id||null))throw new Error('저장 중 Drive 예비 색인 파일이 바뀌었어. 예비 색인 덮어쓰기를 중단했어.');
+    if(f){
+      const curSt=await rgReadFileStamp(f.id);
+      if(!curSt||curSt!==v3.backupStamp)throw new Error('다른 저장 작업이 예비 색인을 변경했거나 검증 정보를 받지 못했어. 예비 색인 덮어쓰기를 중단했어.');
+    }
   }
   async function rgV3SlotBlob(header,items,letter){
     const h=JSON.stringify(header);
@@ -680,10 +1343,18 @@
   }
   function rgMb(n){return (n/1048576).toFixed(0)+'MB';}
   // v2 메인을 스트리밍으로 읽어 슬롯 목록을 보여주고, 고른 슬롯을 카드 단위로 복원한다.
-  async function rgListV2SlotsStreaming(file){
+  async function rgListV2SlotsStreaming(file,initialRev){
+    const listStartRev=typeof initialRev==='string'?initialRev:readCurrentAppRev();
     const total=Number(file.size)||0;
     setStatus('구형 백업(v2) 목록 읽는 중… (파일 전체를 나눠 읽어서 시간이 조금 걸려)','loading');
+    const listStampBefore=await rgNetRetry('구형 백업(v2) 상태 확인',()=>rgReadFileStamp(file.id));
     const result=await rgStreamMainSlots(file.id,{onProgress:read=>setStatus('구형 백업(v2) 목록 읽는 중… '+rgMb(read)+(total?' / '+rgMb(total):''),'loading')});
+    const listStampAfter=await rgNetRetry('구형 백업(v2) 상태 재확인',()=>rgReadFileStamp(file.id));
+    if(!listStampBefore||!listStampAfter||listStampBefore!==listStampAfter){
+      setStatus('구형 백업(v2) 파일의 검증 정보(stamp)를 확인하지 못했거나 목록 읽는 도중 변경됐어. 다시 열어 확인해줘.','err');
+      return;
+    }
+    const expectedStamp=listStampBefore;
     if(!result.slots.length){setStatus('저장된 슬롯이 비어 있어.','err');return;}
     setStatus('구형 백업(v2) 슬롯 '+result.slots.length+'개. 불러올 슬롯을 골라줘. 현재 로컬 데이터는 덮어써져.','');
     const list=q('#drive-slot-list');list.innerHTML='';
@@ -693,23 +1364,99 @@
         if(!await driveConfirm('현재 로컬 데이터를 구형 백업(v2) 슬롯 '+(i+1)+'('+rgFormatSavedAt(slot.meta.savedAt)+' · 카드 '+slot.count+'개)으로 덮어쓸까?'))return;
         if(rgDriveUploading)throw new Error('Drive 저장이 끝난 뒤 다시 시도해줘.');
         await applyDriveStateRG({itemCount:slot.count,rgStreamItems:async handle=>{
-          await rgStreamMainSlots(file.id,{itemFilter:si=>si===i,onItem:async(it,si)=>{if(si===i)await handle(it);}});
-        }});
+          const stBefore=await rgNetRetry('구형 백업(v2) 복원 전 검증',()=>rgReadFileStamp(file.id));
+          if(!stBefore||stBefore!==expectedStamp)throw new Error('구형 백업(v2) 파일이 목록 조회 이후 변경됐거나 손상돼 복원을 중단했어. 로컬 데이터는 아직 변경하지 않았어. 목록을 다시 열어 확인해줘.');
+          const r=await rgStreamMainSlots(file.id,{itemFilter:si=>si===i,onItem:async(it,si)=>{if(si===i)await handle(it);}});
+          const stAfter=await rgNetRetry('구형 백업(v2) 복원 후 검증',()=>rgReadFileStamp(file.id));
+          if(!stAfter||stAfter!==expectedStamp||stAfter!==stBefore)throw new Error('구형 백업(v2) 파일이 복원 도중 변경됐거나 손상돼 복원을 중단했어. 로컬 데이터는 아직 변경하지 않았어. 목록을 다시 열어 확인해줘.');
+          const curSlot=r&&Array.isArray(r.slots)?r.slots[i]:null;
+          const savedMismatch=Boolean(slot.meta&&slot.meta.savedAt)&&curSlot?.meta?.savedAt!==slot.meta.savedAt;
+          const countMismatch=!curSlot||curSlot.count!==slot.count;
+          if(savedMismatch||countMismatch){
+            throw new Error('구형 백업(v2) 파일이 목록 조회 후 변경돼 복원을 중단했어. 목록을 다시 열어 확인해줘.');
+          }
+          return {collections:curSlot?.meta?.collections||r?.header?.collections||slot?.meta?.collections||[]};
+        }},{expectedStartRev:listStartRev});
         setStatus('Drive 불러오기 완료. (구형 v2 슬롯 '+(i+1)+')','ok');safeToast('☁️ Drive 불러오기 완료');closeModal();
       }));
     });
   }
-  // v3 슬롯 파일 하나를 카드 단위로 흘려 읽으며 복원한다. 파일이 끝까지 온전해야 로컬에 반영된다.
-  async function rgRestoreV3Slot(letter,entry){
-    if(rgDriveUploading)throw new Error('Drive 저장이 끝난 뒤 다시 시도해줘.');
+  // v3 슬롯 파일 하나를 카드 단위로 흘려 읽으며 복원한다. 파일이 끝까지 온전하고 선택한 세대와 일치해야 로컬에 반영된다.
+  async function rgValidateDriveV3Card(src,seenCardIds){
+    const fail=msg=>{const ce=new Error(msg);ce.rgSlotCorrupt=true;throw ce;};
+    const obj=x=>x&&typeof x==='object'&&!Array.isArray(x);
+    const cid=rgNormCardId(src?.id);
+    if(!obj(src)||!cid)fail('카드 ID 형식 오류');
+    if(seenCardIds.has(cid))fail('카드 ID 중복');
+    seenCardIds.add(cid);
+    const checkImage=img=>{
+      const tk=rgNormHex64(img.thumbKey),rh=rgNormHex64(img.rgThumbHash);
+      if(img.rgHashConflict||rgHasInvalidInline(img)||(img.thumbStripped!==undefined&&typeof img.thumbStripped!=='boolean')||(rgHasRawHash(img.thumbKey)&&!tk)||(rgHasRawHash(img.rgThumbHash)&&!rh)||(tk&&rh&&tk!==rh))fail('이미지 또는 해시 오류');
+    };
+    checkImage(src);
+    const subs=src.subs===undefined?[]:src.subs,ids=new Set();
+    if(!Array.isArray(subs))fail('subs 형식 오류');
+    for(let i=0;i<subs.length;i++){
+      const sb=subs[i];
+      if(!Object.prototype.hasOwnProperty.call(subs,i)||!obj(sb))fail('subs 원소 오류');
+      if('id' in sb&&sb.id!=null){
+        if(typeof sb.id!=='string'&&!Number.isFinite(sb.id))fail('보조 이미지 ID 형식 오류');
+        const id=rgNormSubId(sb.id);
+        if(id){if(ids.has(id))fail('보조 이미지 ID 중복');ids.add(id);}
+      }
+      checkImage(sb);
+    }
+    const hasCompleteInline=!!(src.thumb&&typeof src.thumb==='string'&&subs.every(s=>typeof s.thumb==='string'&&s.thumb.length>0));
+    if(src.imageUploadError===true&&!hasCompleteInline)fail('이미지 업로드 누락');
+    if('imageFileId' in src&&src.imageFileId!==undefined&&src.imageFileId!==null&&src.imageFileId!==''&&(typeof src.imageFileId!=='string'||!src.imageFileId.trim()))fail('이미지 파일 ID 형식 오류');
+    const imgFileId=typeof src.imageFileId==='string'?src.imageFileId.trim():'';
+    if(!src.imagesStripped||!imgFileId)for(const img of [src,...subs]){
+      const expectedHash=rgNormHex64(img.thumbKey)||rgNormHex64(img.rgThumbHash);
+      if(expectedHash&&typeof img.thumb==='string'&&img.thumb.length>0){
+        const actualHash=rgNormHex64(await rgSha256(img.thumb));
+        if(!actualHash||actualHash!==expectedHash)fail('인라인 이미지와 선언 해시 불일치');
+      }
+    }
+    if(!imgFileId){
+      const sigStr=typeof src.imageSig==='string'?src.imageSig.trim():'';
+      const sigIsEmpty=sigStr==='sha256:d45246537c66f2241817fbb95efdbfdd48ef0ff6067e1e79a6378b490a1ad5d1'||sigStr==='m:0|'||/^m:0(\|[^|]*:0)*$/.test(sigStr);
+      const sigIndicatesVisual=!!sigStr&&!sigIsEmpty;
+      const localKeys=!!(rgDeclaredThumbKey(src)||subs.some(s=>rgDeclaredThumbKey(s)));
+      const explicitlyNoVisual=src.imageHadVisual===false||sigIsEmpty;
+      const hadVisual=!!src.imageHadVisual||!!src.imageUploadError||sigIndicatesVisual||(src.imagesStripped===true&&!explicitlyNoVisual);
+      if((localKeys||src.imagesStripped||(!hasCompleteInline&&(src.imageHadVisual===true||src.imageUploadError===true||sigIndicatesVisual)))&&hadVisual&&(!localKeys||src.imageUploadError||sigIndicatesVisual))fail('이미지 참조 누락');
+      const hasUsableInline=img=>!src.imagesStripped&&typeof img.thumb==='string'&&img.thumb.length>0;
+      const missing=img=>(img.thumbStripped===true||!!rgNormHex64(img.rgThumbHash))&&!hasUsableInline(img)&&!rgDeclaredThumbKey(img);
+      if(missing(src)||subs.some(missing))fail('썸네일 또는 선언 해시 참조 누락');
+    }
+  }
+  async function rgRestoreV3Slot(letter,entry,opts){
+    if(rgDriveUploading||rgDriveRecovering||rgDriveRestoring)throw new Error('진행 중인 Drive 작업이 끝난 뒤 다시 시도해줘.');
+    const expectedStamp=entry&&typeof entry.stamp==='string'?entry.stamp.trim():'';
+    if(!entry?.fileId||!expectedStamp)throw new Error('슬롯 '+letter+'의 검증 정보(stamp)가 없어 복원을 중단했어. 목록을 다시 열어 확인해줘.');
     const total=Number(entry.bytes)||0;
     await applyDriveStateRG({itemCount:entry.itemCount,rgStreamItems:async handle=>{
-      const r=await rgStreamMainSlots(entry.fileId,{v3:true,onItem:async it=>handle(it),
+      const stBefore=await rgNetRetry('슬롯 '+letter+' 복원 전 검증',()=>rgReadFileStamp(entry.fileId));
+      if(!stBefore||stBefore!==expectedStamp)throw new Error('슬롯 '+letter+' 파일이 목록 조회 이후 변경됐거나 손상돼 복원을 중단했어. 로컬 데이터는 아직 변경하지 않았어. 목록을 다시 열어 확인해줘.');
+      const seenCardIds=new Set();
+      const r=await rgStreamMainSlots(entry.fileId,{v3:true,onItem:async it=>{await rgValidateDriveV3Card(it,seenCardIds);return handle(it);},
         onProgress:read=>setStatus('슬롯 '+letter+' 읽는 중… '+rgMb(read)+(total?' / '+rgMb(total):''),'loading')});
+      const stAfter=await rgNetRetry('슬롯 '+letter+' 복원 후 검증',()=>rgReadFileStamp(entry.fileId));
+      if(!stAfter||stAfter!==expectedStamp||stAfter!==stBefore)throw new Error('슬롯 '+letter+' 파일이 복원 도중 변경됐거나 손상돼 복원을 중단했어. 로컬 데이터는 아직 변경하지 않았어. 목록을 다시 열어 확인해줘.');
       const h=r.header;
-      if(h?.kind!=='result-gallery-drive-v3-slot'||h.letter!==letter||r.slots[0]?.count!==Number(h.itemCount))throw new Error('슬롯 '+letter+' 파일이 온전하지 않아 복원을 중단했어. 로컬 데이터는 아직 변경하지 않았어.');
+      const genMismatch=!rgIsValidV3Gen(entry.generation)||!rgIsValidV3Gen(h?.generation)||h.generation!==entry.generation;
+      const savedMismatch=Boolean(entry.savedAt)&&h?.savedAt!==entry.savedAt;
+      const entryCountBad=entry.itemCount!=null&&(typeof entry.itemCount!=='number'||!Number.isInteger(entry.itemCount)||entry.itemCount<0);
+      const countMismatch=typeof h?.itemCount!=='number'||!Number.isInteger(h.itemCount)||h.itemCount<0||entryCountBad||r.slots[0]?.count!==h.itemCount||(entry.itemCount!=null&&r.slots[0]?.count!==entry.itemCount);
+      const verMismatch=h?.version!==3;
+      const collectionsMismatch=h?.collections!==undefined&&!Array.isArray(h.collections);
+      const appFileMismatch=typeof rgV3SlotName==='function'&&h?.appFile!==rgV3SlotName(letter);
+      const deviceMismatch=Boolean(entry.device)&&h?.device!==entry.device;
+      if(h?.kind!=='result-gallery-drive-v3-slot'||verMismatch||collectionsMismatch||appFileMismatch||h.letter!==letter||genMismatch||savedMismatch||deviceMismatch||countMismatch){
+        throw new Error('슬롯 '+letter+' 파일이 선택한 백업 세대와 일치하지 않거나 온전하지 않아 복원을 중단했어. 로컬 데이터는 아직 변경하지 않았어.');
+      }
       return {collections:h.collections||[]};
-    }});
+    }},opts);
   }
   async function rgDeleteV2(file){
     if(rgDriveUploading||rgDriveRecovering)throw new Error('진행 중인 저장/복구가 끝난 뒤 다시 눌러줘.');
@@ -722,54 +1469,264 @@
     setStatus('구형 백업(v2) 메인 파일을 삭제했어.\n삭제한 파일: '+file.name+' ('+size+')\nv3 슬롯과 이미지 파일은 그대로야.','ok');
   }
   // 색인 2개가 모두 읽히지 않을 때: 슬롯 파일을 끝까지 읽어 자기 정보로 색인을 다시 만든다. 슬롯·이미지는 바꾸지 않는다.
+  // 재구성 시작 시점의 색인·슬롯 스냅샷을 기록해 도중 타 기기가 새 세대를 저장한 경우 덮어쓰지 않고 중단한다.
   async function rgV3RebuildIndex(){
     if(rgDriveUploading||rgDriveRecovering)throw new Error('진행 중인 저장/복구가 끝난 뒤 다시 눌러줘.');
     if(!await driveConfirm('슬롯 파일 A~D를 끝까지 읽어 색인을 다시 만들까?\n슬롯 파일과 이미지는 바꾸지 않고, 색인 파일 2개만 새로 써.'))return;
+    if(rgDriveUploading||rgDriveRecovering||rgDriveRestoring)throw new Error('진행 중인 작업이 끝난 뒤 다시 눌러줘.');
     rgDriveUploading=true;try{window.rgDriveSaveBusy=true;}catch(_){}
+    let commit;
     try{
+      const snapMeta=async name=>{
+        const f=await findDriveFileByName(name);
+        if(!f?.id)return {id:'',stamp:''};
+        const st=await rgNetRetry(name+' 상태 확인',()=>rgReadFileStamp(f.id));
+        return {id:f.id,stamp:st||'',size:Number(f.size)||0};
+      };
+      const initIdx=await snapMeta(rgV3IndexName());
+      const initBak=await snapMeta(rgV3IndexBackupName());
+      const observedSlots={};
       const found={},notes=[];
-      for(const L of RG_V3_SLOTS){
-        const f=await findDriveFileByName(rgV3SlotName(L));
-        if(!f){found[L]=null;continue;}
+      const readCandidate=async(L,f,preStamp)=>{
+        let parsedSlot=null;
         try{
+          const seenCardIds=new Set();
           const refs=[];const total=Number(f.size)||0;
-          const r=await rgStreamMainSlots(f.id,{v3:true,onItem:async it=>{refs.push([it.id,it.imageFileId||'',it.imageSig||'',it.rgImageRevision??null,it.rgTrackingVersion??null]);},
+          const r=await rgStreamMainSlots(f.id,{v3:true,onItem:async it=>{await rgValidateDriveV3Card(it,seenCardIds);refs.push([it.id,it.imageFileId||'',it.imageSig||'',it.rgImageRevision??null,it.rgTrackingVersion??null,it.imageStamp||'',Number(it.rgImageFormatVer)||0,typeof it.rgImageOwnerProof==='string'?it.rgImageOwnerProof:'']);},
             onProgress:read=>setStatus('색인 재구성: 슬롯 '+L+' 확인 중… '+rgMb(read)+(total?' / '+rgMb(total):''),'loading')});
           const h=r.header;
-          if(h?.kind!=='result-gallery-drive-v3-slot'||h.letter!==L||r.slots[0]?.count!==Number(h.itemCount))throw new Error('자기 정보와 내용이 맞지 않음');
-          found[L]={entry:{fileId:f.id,generation:h.generation,savedAt:h.savedAt,device:h.device,app:h.app,itemCount:h.itemCount,bytes:Number(f.size)||0,stamp:await rgReadFileStamp(f.id)},refs};
-        }catch(e){found[L]=null;notes.push('슬롯 '+L+': '+((e&&e.message)||e));}
+          if(h?.kind!=='result-gallery-drive-v3-slot'||h?.version!==3||(typeof rgV3SlotName==='function'&&h?.appFile!==rgV3SlotName(L))||h.letter!==L||!rgIsValidV3Gen(h.generation)||typeof h.itemCount!=='number'||!Number.isInteger(h.itemCount)||h.itemCount<0||r.slots[0]?.count!==h.itemCount||(h.collections!==undefined&&!Array.isArray(h.collections))){
+            const ce=new Error('자기 정보와 내용이 맞지 않음');ce.rgSlotCorrupt=true;throw ce;
+          }
+          parsedSlot={h,refs};
+        }catch(e){
+          // 명확한 JSON/슬롯 형식 손상일 때만 null 슬롯으로 제외하고, 네트워크·스트림·인증·기타 오류는 전부 중단한다.
+          const isConfirmedCorrupt=(e instanceof SyntaxError)||!!(e&&e.rgSlotCorrupt);
+          if(!isConfirmedCorrupt||rgIsTransientOrAuthError(e)){
+            throw new Error('슬롯 '+L+' 읽기 중 오류가 발생해 색인 재구성을 중단했어. 기존 파일은 변경하지 않았어: '+((e&&e.message)||e));
+          }
+          notes.push('슬롯 '+L+' ('+f.id+'): '+((e&&e.message)||e));
+          const corruptStamp=await rgNetRetry('슬롯 '+L+' 상태 확인',()=>rgReadFileStamp(f.id));
+          if(!preStamp||!corruptStamp||corruptStamp!==preStamp){
+            throw new Error('색인 재구성 중 슬롯 '+L+' 파일이 변경돼 재구성을 중단했어. 기존 파일은 변경하지 않았어.');
+          }
+          return null;
+        }
+        if(parsedSlot){
+          // 스탬프 메타 조회 오류(SyntaxError 포함)는 슬롯 자체 손상으로 오판하지 않고 즉시 중단한다.
+          const stamp=await rgReadFileStamp(f.id);
+          if(!preStamp||!stamp||stamp!==preStamp)throw new Error('슬롯 '+L+' 스탬프 정보가 없거나 읽는 중 변경돼 색인 재구성을 중단했어. 기존 파일은 변경하지 않았어.');
+          const {h,refs}=parsedSlot;
+          return {entry:{fileId:f.id,generation:h.generation,savedAt:h.savedAt,device:h.device,app:h.app,itemCount:h.itemCount,bytes:Number(f.size)||0,stamp},refs};
+        }
+      };
+      for(const L of RG_V3_SLOTS){
+        const files=await listSlotFiles(rgV3SlotName(L));
+        const stamps=new Map();
+        observedSlots[L]={ids:files.map(f=>f.id),stamps};
+        found[L]=null;
+        for(const f of files){
+          const preStamp=await rgNetRetry('슬롯 '+L+' 사전 상태 확인',()=>rgReadFileStamp(f.id));
+          const candidate=await readCandidate(L,f,preStamp);
+          stamps.set(f.id,preStamp);
+          if(candidate&&(!found[L]||Number(candidate.entry.generation)>Number(found[L].entry.generation)))found[L]=candidate;
+        }
       }
+      const slotChanged=async L=>{
+        const files=await listSlotFiles(rgV3SlotName(L));
+        const {ids,stamps}=observedSlots[L];
+        if(files.length!==ids.length)return true;
+        for(const f of files){
+          if(!stamps.has(f.id)||await rgReadFileStamp(f.id)!==stamps.get(f.id))return true;
+        }
+        return false;
+      };
       let latest=null;
       for(const L of RG_V3_SLOTS)if(found[L]&&(!latest||Number(found[L].entry.generation)>Number(found[latest].entry.generation)))latest=L;
       if(!latest)throw new Error('온전한 슬롯 파일을 찾지 못해 색인을 만들 수 없어.'+(notes.length?'\n'+notes.join('\n'):''));
       const idx={version:3,kind:'result-gallery-drive-v3-index',appFile:rgV3IndexName(),updatedAt:nowIso(),latest,slots:{},ref:found[latest].refs,rebuiltAt:nowIso()};
       for(const L of RG_V3_SLOTS)idx.slots[L]=found[L]?found[L].entry:null;
       const blob=new Blob([JSON.stringify(idx)],{type:'application/json'});
-      for(const name of [rgV3IndexName(),rgV3IndexBackupName()]){
-        const f=await findDriveFileByName(name);
-        const w=await rgWriteMainBlob(f?.id||null,blob,name);
-        if(!w?.id||!await rgVerifyMainBlob(w.id,blob))throw new Error(name+' 저장 후 검증 내용이 일치하지 않아.');
+      const expectedMeta={idx:initIdx,bak:initBak};
+      const checkRebuildUnchanged=async()=>{
+        for(const L of RG_V3_SLOTS){
+          if(await slotChanged(L)){
+            throw new Error('색인 재구성 중 다른 기기에서 슬롯 '+L+' 파일이 변경돼 재구성을 중단했어. 기존 백업은 그대로야.');
+          }
+        }
+        for(const [name,exp] of [[rgV3IndexName(),expectedMeta.idx],[rgV3IndexBackupName(),expectedMeta.bak]]){
+          const curTarget=await snapMeta(name);
+          if(curTarget.id!==exp.id||(curTarget.id&&(!curTarget.stamp||curTarget.stamp!==exp.stamp))){
+            throw new Error('색인 재구성 중 다른 기기에서 '+name+' 파일이 변경돼 덮어쓰기를 중단했어. 기존 백업은 그대로야.');
+          }
+        }
+      };
+      const idxMaxGen=d=>RG_V3_SLOTS.reduce((m,L)=>Math.max(m,Number(d?.slots?.[L]?.generation)||0),0);
+      const rebuiltMaxGen=idxMaxGen(idx);
+      commit=await acquireDriveCommit();
+      for(const [key,name] of [['idx',rgV3IndexName()],['bak',rgV3IndexBackupName()]]){
+        const initSnap=expectedMeta[key];
+        await rgNetRetry(name+' 변경 확인',()=>checkRebuildUnchanged());
+        await commit.verify();
+        const w=await rgWriteMainBlobRetry(name+' 저장',initSnap.id||null,blob,name,async()=>{
+          try{await checkRebuildUnchanged();return null;}
+          catch(e){
+            const curF=initSnap.id?{id:initSnap.id}:(await findDriveFileByName(name));
+            if(curF?.id&&await rgVerifyMainBlob(curF.id,blob))return {id:curF.id,name};
+            throw e;
+          }
+        });
+        if(!w?.id||!await rgNetRetry(name+' 검증',()=>rgVerifyMainBlob(w.id,blob)))throw new Error(name+' 저장 후 검증 내용이 일치하지 않아.');
+        // 본색인·예비색인 모두 쓰기 직후 타 기기 동시 저장(슬롯 또는 상대 색인 변경)을 즉시 검증하고,
+        // 더 최신 세대가 발견되면 방금 쓴 파일을 상대 최신 색인으로 즉시 복구해 본·예비 세대 불일치를 원천 차단한다.
+        const peerKey=key==='idx'?'bak':'idx';
+        const peerName=key==='idx'?rgV3IndexBackupName():rgV3IndexName();
+        let postConflict=false;
+        for(const L of RG_V3_SLOTS){
+          if(await slotChanged(L)){postConflict=true;break;}
+        }
+        const curPeerSnap=await snapMeta(peerName);
+        if(curPeerSnap.id!==expectedMeta[peerKey].id||(curPeerSnap.id&&(!curPeerSnap.stamp||curPeerSnap.stamp!==expectedMeta[peerKey].stamp))){postConflict=true;}
+        if(postConflict){
+          let repairErr=null;
+            try{
+              let writtenTargetStamp=rgDriveFileStamp(w)||await rgNetRetry(name+' 복구 전 상태 확인',()=>rgReadFileStamp(w.id));
+              if(!writtenTargetStamp)throw new Error(name+' 복구 전 스탬프가 없어.');
+              const readLatestPeer=async()=>{
+                const snap=await snapMeta(peerName);
+                if(!snap.id)return null;
+                const data=await readDriveFile(snap.id);
+                return rgV3ValidIndex(data)?{snap,data,gen:idxMaxGen(data)}:null;
+              };
+              let latestPeer=await rgNetRetry(name+' 최신 세대 확인',()=>collectNewerIndex(idx,rebuiltMaxGen));
+              if(latestPeer&&latestPeer.gen>rebuiltMaxGen){
+                let repairBlob=new Blob([JSON.stringify(latestPeer.data)],{type:'application/json'});
+                const repair=async round=>{
+                  const freshPeer=await readLatestPeer();
+                  if(freshPeer&&freshPeer.gen>latestPeer.gen){
+                    latestPeer=freshPeer;
+                    repairBlob=new Blob([JSON.stringify(latestPeer.data)],{type:'application/json'});
+                  }
+                  const curWStamp=await rgReadFileStamp(w.id);
+                  if(!curWStamp)throw new Error(name+' 복구 대상 스탬프가 없어.');
+                  if(curWStamp!==writtenTargetStamp){
+                    const curWData=await readDriveFile(w.id);
+                    if(rgV3ValidIndex(curWData)&&idxMaxGen(curWData)>=latestPeer.gen){
+                      latestPeer={data:curWData,gen:idxMaxGen(curWData)};
+                      repairBlob=new Blob([JSON.stringify(curWData)],{type:'application/json'});
+                      return {id:w.id,name}; // 이미 타 기기가 최신 세대(또는 동등 이상)로 갱신 완료함 → 덮어쓰지 않고 중단
+                    }
+                    throw new Error(name+' 파일이 복구 재시도 중 예상치 못하게 변경돼 덮어쓰기를 중단했어.');
+                  }
+                  const rw=await rgWriteMainBlob(w.id,repairBlob,name);
+                  if(!rw?.id)throw new Error(name+' 복구 대상 ID가 없어.');
+                  const nextStamp=await rgReadFileStamp(rw.id);
+                  if(!nextStamp||!await rgVerifyMainBlob(rw.id,repairBlob))throw new Error(name+' 최신 세대 복구 검증에 실패했어.');
+                  const after=await collectNewerIndex(latestPeer.data,latestPeer.gen);
+                  if(after.gen<=latestPeer.gen)return rw;
+                  if(round>=3)throw new Error(name+' 복구 3회 후에도 더 높은 세대가 발견됐어.');
+                  latestPeer=after;
+                  repairBlob=new Blob([JSON.stringify(after.data)],{type:'application/json'});
+                  writtenTargetStamp=nextStamp;
+                  return null;
+                };
+                for(let round=1;round<=3;round++){
+                  if(await rgNetRetry(name+' 최신 세대 복구',()=>repair(round)))break;
+                }
+                if(key==='bak'&&expectedMeta.idx.id&&expectedMeta.idx.stamp){
+                  const curIdxSt=await rgReadFileStamp(expectedMeta.idx.id);
+                  if(curIdxSt&&curIdxSt===expectedMeta.idx.stamp){
+                    const iw=await rgWriteMainBlob(expectedMeta.idx.id,repairBlob,rgV3IndexName());
+                    if(iw?.id!==expectedMeta.idx.id||!await rgVerifyMainBlob(iw.id,repairBlob))throw new Error('본 색인 동반 복구 검증에 실패했어.');
+                  }
+                }
+              }
+              async function collectNewerIndex(baseIdx,baseGen){
+                  const peer=await readLatestPeer();
+                  const base=peer&&peer.gen>=baseGen?peer.data:baseIdx;
+                  const baseMax=idxMaxGen(base),slots={...(base.slots||{})};
+                  let bestGen=baseMax,latest=base.latest,ref=base.ref;
+                  for(const L of RG_V3_SLOTS){
+                    for(const f of await listSlotFiles(rgV3SlotName(L))){
+                      const stamp=await rgReadFileStamp(f.id);
+                      if(stamp&&stamp===observedSlots[L].stamps.get(f.id))continue;
+                      const candidate=await readCandidate(L,f,stamp);
+                      if(!candidate)continue;
+                      const gen=Number(candidate.entry.generation);
+                      if(gen<=baseMax||gen<=Number(slots[L]?.generation||0))continue;
+                      slots[L]=candidate.entry;
+                      if(gen>bestGen){bestGen=gen;latest=L;ref=candidate.refs;}
+                    }
+                  }
+                  const nextData=bestGen>baseMax?{...base,slots,latest,ref,updatedAt:nowIso()}:base;
+                  return {data:nextData,gen:idxMaxGen(nextData)};
+              }
+            }catch(re){repairErr=re;}
+          if(repairErr){
+            throw new Error('색인 재구성 중 타 기기 변경이 감지돼 '+name+' 최신 세대 복구를 시도했으나 실패했어. 목록을 다시 열어 확인해줘: '+((repairErr&&repairErr.message)||repairErr));
+          }
+          throw new Error('색인 재구성 중 다른 기기에서 더 최신 백업이 저장돼 세대 불일치를 복구·방지하고 중단했어.');
+        }
+        const newSt=await rgNetRetry(name+' 상태 확인',()=>rgReadFileStamp(w.id));
+        if(!newSt)throw new Error(name+' 저장 후 스탬프를 확인하지 못했어.');
+        expectedMeta[key]={id:w.id,stamp:newSt};
       }
       const kept=RG_V3_SLOTS.filter(L=>idx.slots[L]).map(L=>L+'(세대 '+idx.slots[L].generation+')').join(' · ');
       setStatus('색인 재구성 완료.\n보관 중인 슬롯: '+kept+(notes.length?'\n제외한 슬롯:\n'+notes.join('\n'):''),'ok');
     }finally{
+      if(commit)await commit.release();
       rgDriveUploading=false;
       try{window.rgDriveSaveBusy=false;if(typeof window.onResultGalleryDriveSaveEnd==='function')window.onResultGalleryDriveSaveEnd();}catch(_){}
     }
   }
   // 불러오기 목록 (Result Gallery): v3 슬롯을 세대 순으로 보여주고, 구형 v2가 있으면 보기/정리 항목을 붙인다.
-  async function rgListSlotsRG(){
+  // 서로 다른 버전이 같은 세대·글자에 저장하면 색인 한 곳에만 남을 수 있다.
+  // 본문은 사용자가 선택할 때 읽고, 일반 복원과 동일하게 파일 상태·세대·이미지를 검증한다.
+  async function rgListParallelSlots(v3,list,rev){
+    const indexed=new Set(RG_V3_SLOTS.map(L=>v3.index.slots[L]?.fileId).filter(Boolean));
+    let count=0;
+    for(const L of RG_V3_SLOTS){
+      const primary=v3.index.slots[L];
+      if(!primary||v3.slotStates[L]!=='ok')continue;
+      const files=await listSlotFiles(rgV3SlotName(L));
+      for(const f of files){
+        if(indexed.has(f.id))continue;
+        const stamp=rgDriveFileStamp(f);
+        if(!stamp)continue;
+        const info=rgFormatSavedAt(f.modifiedTime)+' · '+formatBytes(Number(f.size)||0)+' · 선택 후 내용 검증';
+        list.appendChild(rgActionButton('📦 슬롯 '+L+' 다른 저장본 '+(++count),info,async()=>{
+          if(await rgReadFileStamp(f.id)!==stamp)throw new Error('파일이 변경됐어. 목록을 다시 열어줘.');
+          setStatus('다른 저장본을 확인하는 중…','loading');
+          const r=await rgStreamMainSlots(f.id,{v3:true}),h=r.header;
+          if(h?.kind!=='result-gallery-drive-v3-slot'||h.version!==3||h.appFile!==rgV3SlotName(L)||
+             h.letter!==L||!rgIsValidV3Gen(h.generation)||h.itemCount!==r.slots[0]?.count||await rgReadFileStamp(f.id)!==stamp)
+            throw new Error('슬롯 정보를 검증하지 못해 복원을 중단했어.');
+          const entry={fileId:f.id,stamp,generation:h.generation,savedAt:h.savedAt,itemCount:h.itemCount,device:h.device,bytes:Number(f.size)||0};
+          const detail='슬롯 '+L+' · 세대 '+h.generation+' · '+rgFormatSavedAt(h.savedAt)+' · '+(h.device||'기기 불명')+' · 카드 '+h.itemCount+'개';
+          setStatus(detail,'');
+          if(!await driveConfirm(detail+'\n현재 색인에 없는 저장본이야. 로컬 데이터를 이 저장본으로 덮어쓸까?'))return;
+          await rgRestoreV3Slot(L,entry,{expectedStartRev:rev});
+          setStatus('Drive 불러오기 완료.','ok');safeToast('☁️ Drive 불러오기 완료');closeModal();
+        }));
+      }
+    }
+    return count;
+  }
+
+  async function rgListSlotsRG(initialRev){
+    const listStartRev=typeof initialRev==='string'?initialRev:readCurrentAppRev();
     const list=q('#drive-slot-list');list.innerHTML='';
     setStatus('Drive 백업 색인 확인 중…','loading');
     const v2File=await findDriveFileByName(rgMainFileName());
     let v3=null,v3Error=null;
     try{v3=await rgV3Load();}catch(e){v3Error=e;}
-    if(!v3Error&&!v3.index&&!v2File)return false;
+    const hasOrphanOrBroken=!!(v3&&RG_V3_SLOTS.some(L=>v3.slotStates[L]==='orphan'||v3.slotStates[L]==='broken'));
+    if(!v3Error&&!v3.index&&!hasOrphanOrBroken&&!v2File)return false;
     let statusMsg='';
     if(v3Error){
       statusMsg=((v3Error&&v3Error.message)||String(v3Error))+'\n아래 "색인 재구성"으로 슬롯 파일에서 색인을 다시 만들 수 있어.';
-      list.appendChild(rgActionButton('🛠 색인 재구성','슬롯 파일을 끝까지 읽어 색인 2개를 다시 만들어. 슬롯과 이미지는 바꾸지 않아.',rgV3RebuildIndex));
+      }else if(!v3.index&&hasOrphanOrBroken){
+      statusMsg='Drive 백업 색인은 없지만 슬롯 파일이 발견됐어.\n아래 "색인 재구성"으로 슬롯 파일에서 색인을 복구할 수 있어.';
     }else if(v3.index){
       const filled=RG_V3_SLOTS.filter(L=>v3.index.slots[L]).sort((a,b)=>Number(v3.index.slots[b].generation)-Number(v3.index.slots[a].generation));
       const rec=rgV3LatestValid(v3);
@@ -783,17 +1740,29 @@
         list.appendChild(rgActionButton(title,info,async()=>{
           if(!ok){setStatus('슬롯 '+L+'은 저장 중 중단돼 내용이 온전하지 않을 수 있어. 다른 슬롯을 골라줘.\n이 자리는 다음 저장 때 다시 써.','err');return;}
           if(!await driveConfirm('현재 로컬 데이터를 슬롯 '+L+'(세대 '+e.generation+' · '+rgFormatSavedAt(e.savedAt)+' · 카드 '+e.itemCount+'개)으로 덮어쓸까?'+(warn?'\n\n'+warn.replace(/^ · /,''):'')))return;
-          await rgRestoreV3Slot(L,e);
+          await rgRestoreV3Slot(L,e,{expectedStartRev:listStartRev});
           setStatus('Drive 불러오기 완료. (슬롯 '+L+' · 세대 '+e.generation+')','ok');safeToast('☁️ Drive 불러오기 완료');closeModal();
         }));
       });
       statusMsg='Drive 백업 슬롯 '+filled.length+'개 (v3). 불러올 슬롯을 골라줘. 현재 로컬 데이터는 덮어써져.'+(v3.fromBackup?'\n본 색인을 읽지 못해 예비 색인으로 표시했어. 다음 저장 때 본 색인을 다시 써.':'');
     }
+    if(v3?.index){
+      try{if(await rgListParallelSlots(v3,list,listStartRev))statusMsg+='\n색인 밖의 다른 저장본도 표시했어. 기기와 시각을 확인해줘.';}
+      catch(e){statusMsg+='\n다른 저장본은 확인하지 못했어: '+(e.message||e);}
+    }
+    if(v3?.index&&(hasOrphanOrBroken||v3.fromBackup))statusMsg+='\n⚠ 색인에 반영되지 않았거나 변경된 슬롯(또는 본·예비 색인 불일치)이 있어. 아래 "색인 재구성"을 실행해 색인을 맞춰줘.';
+    if(v3Error||v3?.index||hasOrphanOrBroken)list.appendChild(rgActionButton('🛠 색인 재구성','슬롯 파일을 끝까지 읽어 색인 2개를 다시 만들어. 슬롯과 이미지는 바꾸지 않아.',rgV3RebuildIndex));
     if(v2File){
-      list.appendChild(rgActionButton('📦 구형 백업(v2) 보기',formatBytes(Number(v2File.size)||0)+' · 목록을 읽는 데 시간이 조금 걸려',()=>rgListV2SlotsStreaming(v2File)));
+      list.appendChild(rgActionButton('📦 구형 백업(v2) 보기',formatBytes(Number(v2File.size)||0)+' · 목록을 읽는 데 시간이 조금 걸려',()=>rgListV2SlotsStreaming(v2File,listStartRev)));
       if(v3?.index&&rgV3MaxGeneration(v3)>=2&&rgV3LatestValid(v3))list.appendChild(rgActionButton('🧹 구형 백업(v2) 정리','v3 저장이 2번 이상 성공했어. v2 메인 파일 1개만 삭제해 (이미지 파일은 유지)',()=>rgDeleteV2(v2File)));
       if(!statusMsg)statusMsg='v3 백업이 아직 없어. 구형 백업(v2)만 있어.';
     }
+    try{
+      const v1File=await findDriveFile();
+      if(v1File&&v1File.id!==v2File?.id){
+        list.appendChild(rgActionButton('📦 구형 백업(v1 단일 파일) 보기',formatBytes(Number(v1File.size)||0)+' · 분리 저장 이전 백업',()=>renderSingleFileSlots(v1File,'구형 v1',listStartRev)));
+      }
+    }catch(_){}
     setStatus(statusMsg,v3Error?'err':'');
     return true;
   }
@@ -856,13 +1825,24 @@
     }
   }
   function rgDiagnoseImages(items){
+    const hasRaw=v=>v!=null&&v!==''&&!(typeof v==='string'&&!v.trim());
+    const isData=typeof rgIsDataUrl==='function'?rgIsDataUrl:v=>{if(typeof v!=='string')return false;let i=v.indexOf(','),n=0,p=0;if(i<13||!/^data:image\/[a-z0-9][a-z0-9.+-]*(?:;[a-z0-9.+-]+=[^;,]+)*;base64$/i.test(v.slice(0,i)))return false;while(++i<v.length){const c=v.charCodeAt(i);if(c===32||c===9||c===10||c===13)continue;n++;if(c===61){if(++p>2)return false}else if(p||!(c>=65&&c<=90||c>=97&&c<=122||c>=48&&c<=57||c===43||c===47))return false}return n>=4&&n%4===0};
+    const hex64=v=>typeof v==='string'&&/^[a-fA-F0-9]{64}$/.test(v)?v.toLowerCase():'';
+    const hasConflict=typeof rgHasImageConflict==='function'?rgHasImageConflict:img=>{
+      if(!img)return false;
+      const tk=hex64(img.thumbKey),rh=hex64(img.rgThumbHash);
+      return !!(img.rgHashConflict||(img.thumbStripped!==undefined&&typeof img.thumbStripped!=='boolean')||(img.thumb!=null&&img.thumb!==''&&!isData(img.thumb))||(hasRaw(img.thumbKey)&&!tk)||(hasRaw(img.rgThumbHash)&&!rh)||(tk&&rh&&tk!==rh));
+    };
     const issues=[];let totalImages=0,presentWithFlag=0,emptyWithoutFlag=0;
     (items||[]).forEach((card,index)=>{
       const missing=[];
       function inspect(img,position){
         totalImages++;
-        if(rgImgPresent(img)){if(img.thumbStripped)presentWithFlag++;return;}
-        if(!img.thumbStripped){emptyWithoutFlag++;return;}
+        if(hasConflict(img)){missing.push({position,id:String(img.id||''),fileName:String(img.fileName||img.title||'')});return;}
+        if(rgImgPresent(img)){if(img.thumbStripped===true)presentWithFlag++;return;}
+        // thumbKey가 선언돼 있는데 저장소 캐시에서 제거(손상/누락)된 경우는 이미지가 원래 없던 카드가 아니라 손상·누락으로 차단한다.
+        if(rgDeclaredThumbKey(img)||hex64(img.rgThumbHash)){missing.push({position,id:String(img.id||''),fileName:String(img.fileName||img.title||'')});return;}
+        if(!(img.thumbStripped===true)){emptyWithoutFlag++;return;}
         missing.push({position,id:String(img.id||''),fileName:String(img.fileName||img.title||'')});
       }
       inspect(card,'대표 이미지');
@@ -875,7 +1855,7 @@
       '저장 차단: '+issues.length+'카드 / '+missingCount+'이미지',
       '이미지는 있고 제외 표시만 남은 항목: '+presentWithFlag+'개 (저장 차단 안 함)',
       '이미지와 제외 표시가 모두 없는 항목: '+emptyWithoutFlag+'개 (현재 보호 조건으로 차단 안 함)',
-      '', '이 검사는 현재 메모리의 이미지 유무와 thumbStripped 표시만 확인합니다.',
+      '', '이 검사는 메모리의 이미지 유무, 제외 표시, 인라인 형식과 해시 충돌을 확인합니다.',
       'Drive에 이미지가 남아 있는지, 왜 비었는지, 이미지 파일 내용이 정상인지는 아직 확인하지 않았습니다.',
       '진단 자체는 로컬 데이터와 Drive를 변경하지 않으며 해시를 계산하지 않습니다.', ''];
     try{
@@ -958,7 +1938,7 @@
   }
   function rgCheckImagesBeforeSave(items){
     const report=rgDiagnoseImages(items);
-    if(report.issues.length)throw new Error('이미지 내용이 비어 있고 제외 표시가 남은 '+report.issues.length+'카드 / '+report.missingCount+'이미지가 있어. 저장 문제 진단 버튼을 눌러 카드 이름과 이미지 위치를 확인해줘.');
+    if(report.issues.length)throw new Error('이미지 누락, 인라인 형식 오류 또는 해시 충돌이 있는 '+report.issues.length+'카드 / '+report.missingCount+'이미지가 있어. 저장 문제 진단 버튼을 눌러 카드 이름과 이미지 위치를 확인해줘.');
     return report;
   }
 
@@ -973,7 +1953,19 @@
     return ()=>{shield.remove();document.removeEventListener('keydown',block,true);};
   }
   function rgSameOriginal(a,b){
-    if(a.fileHash&&b.fileHash)return a.fileHash===b.fileHash;
+    const hex64=v=>typeof v==='string'&&/^[a-fA-F0-9]{64}$/.test(v)?v.toLowerCase():'';
+    const hasRaw=v=>v!=null&&v!==''&&!(typeof v==='string'&&!v.trim());
+    if((hasRaw(a?.thumbKey)&&!hex64(a.thumbKey))||(hasRaw(a?.rgThumbHash)&&!hex64(a.rgThumbHash))||(hasRaw(b?.thumbKey)&&!hex64(b.thumbKey))||(hasRaw(b?.rgThumbHash)&&!hex64(b.rgThumbHash)))return false;
+    const ah=[...new Set([a.thumbKey,a.rgThumbHash].map(hex64).filter(Boolean))];
+    const bh=[...new Set([b.thumbKey,b.rgThumbHash].map(hex64).filter(Boolean))];
+    if(ah.length>1||bh.length>1)return false;
+    if(ah.length===1&&bh.length===1&&ah[0]!==bh[0])return false;
+    const isSha=h=>typeof h==='string'&&h.startsWith('sha256:');
+    if(a?.rgHashConflict||b?.rgHashConflict)return isSha(a?.fileHash)&&isSha(b?.fileHash)&&a.fileHash===b.fileHash&&!!hex64(a.fileHash.slice(7));
+    if(a.fileHash&&b.fileHash){
+      if(isSha(a.fileHash)&&isSha(b.fileHash))return a.fileHash===b.fileHash;
+      if(!isSha(a.fileHash)&&!isSha(b.fileHash)&&a.fileHash!==b.fileHash)return false;
+    }
     return !!a.fileName&&a.fileName===b.fileName&&Number.isFinite(a.size)&&a.size>0&&a.size===b.size;
   }
   // Legacy length signatures cannot prove image identity. Require a visible, explicit choice.
@@ -1029,13 +2021,15 @@
   }
 
   async function rgRecoverMissingHeads(){
-    if(rgDriveRecovering||rgDriveUploading){setStatus('진행 중인 저장/복구가 끝난 뒤 다시 눌러줘.','loading');return;}
+    if(rgDriveRecovering||rgDriveUploading||rgDriveRestoring){setStatus('진행 중인 저장/복구가 끝난 뒤 다시 눌러줘.','loading');return;}
     if(typeof idbReplaceItems!=='function'||typeof saveResultGalleryToIndexedDBNow!=='function'){
       setStatus('현재 HTML에서 안전한 로컬 저장 기능을 찾지 못했어. 데이터를 변경하지 않았어.','err');return;
     }
-    const targets=(state.items||[]).filter(it=>!it.thumb&&it.thumbStripped);
+    const isData=typeof rgIsDataUrl==='function'?rgIsDataUrl:v=>{if(typeof v!=='string')return false;let i=v.indexOf(','),n=0,p=0;if(i<13||!/^data:image\/[a-z0-9][a-z0-9.+-]*(?:;[a-z0-9.+-]+=[^;,]+)*;base64$/i.test(v.slice(0,i)))return false;while(++i<v.length){const c=v.charCodeAt(i);if(c===32||c===9||c===10||c===13)continue;n++;if(c===61){if(++p>2)return false}else if(p||!(c>=65&&c<=90||c>=97&&c<=122||c>=48&&c<=57||c===43||c===47))return false}return n>=4&&n%4===0};
+    const targets=(state.items||[]).filter(it=>it&&(it.thumb==null||it.thumb==='')&&it.thumbStripped);
     if(!targets.length){setStatus('복구할 빈 대표 이미지가 없어.','ok');return;}
     rgDriveRecovering=true;
+    try{window.rgDriveSaveBusy=true;}catch(_){}
     let committed=false,releaseShield=()=>{};
     const log=[];
     try{
@@ -1044,31 +2038,43 @@
       const found=new Map(),legacyCandidates=new Map();
       for(const target of targets){
         const reasons=[];
-        const identity={id:target.id,fileHash:target.fileHash,fileName:target.fileName,size:target.size,rgThumbHash:target.rgThumbHash};
+        const identity={id:target.id,fileHash:target.fileHash,fileName:target.fileName,size:target.size,rgThumbHash:target.rgThumbHash,thumbKey:target.thumbKey,rgHashConflict:!!target.rgHashConflict};
+        const hex64=v=>typeof v==='string'&&/^[a-fA-F0-9]{64}$/.test(v)?v.toLowerCase():'';
+        const hasRaw=v=>v!=null&&v!==''&&!(typeof v==='string'&&!v.trim());
+        const isSha=h=>typeof h==='string'&&/^sha256:[a-fA-F0-9]{64}$/.test(h);
+        if((hasRaw(identity.thumbKey)&&!hex64(identity.thumbKey))||(hasRaw(identity.rgThumbHash)&&!hex64(identity.rgThumbHash))){log.push((target.title||target.id)+': 로컬 이미지 해시 형식 오류로 복구를 건너뜀');continue;}
+        if(identity.rgHashConflict&&!isSha(identity.fileHash)){log.push((target.title||target.id)+': 해시 충돌 보류 카드에 원본 SHA-256이 없어 복구를 건너뜀');continue;}
+        const expectedHashes=[...new Set([identity.rgThumbHash,identity.thumbKey].map(hex64).filter(Boolean))];
+        if(expectedHashes.length>1){log.push((target.title||target.id)+': 로컬 대표 이미지 해시(thumbKey/rgThumbHash)가 서로 모순돼 복구를 건너뜀');continue;}
         if(!target.id||(state.items||[]).filter(it=>it.id===target.id).length!==1){log.push((target.title||target.id)+': 카드 ID 중복/누락으로 건너뜀');continue;}
         for(let i=0;i<main.slots.length;i++){
           const matches=main.slots[i].items.filter(it=>it.id===target.id);
           if(matches.length!==1){reasons.push('슬롯 '+main.slots[i].label+': 일치하는 카드 없음 또는 ID 중복');continue;}
           const src=matches[0];
+          const combinedExpected=[...new Set([...expectedHashes,src.rgThumbHash,src.thumbKey].map(hex64).filter(Boolean))];
+          if(combinedExpected.length>1){reasons.push('슬롯 '+main.slots[i].label+': 로컬·원격 대표 이미지 해시 선언 불일치');continue;}
           if(!rgSameOriginal(identity,src)){reasons.push('슬롯 '+main.slots[i].label+': 대표 원본 정보 불일치');continue;}
           if(!src.imageFileId){reasons.push('슬롯 '+main.slots[i].label+': 이미지 파일 참조 없음');continue;}
           setStatus('대표 이미지 확인 '+(found.size+1)+' / '+targets.length+' · 슬롯 '+main.slots[i].label+'\n'+(target.title||target.fileName||target.id),'loading');
           try{
             const data=await readDriveFile(src.imageFileId);
             if(data?.kind!=='result-gallery-item-images'||data.itemId!==target.id)throw new Error('이미지 파일의 카드 ID/형식 불일치');
-            if(typeof data.thumb!=='string'||!data.thumb.startsWith('data:image/'))throw new Error('파일에 대표 이미지 내용이 없음');
+            if(!isData(data.thumb))throw new Error('파일에 대표 이미지 내용이 없음');
             if(String(src.imageSig||'').startsWith('sha256:')){
               if(await rgStrongImageSig(data)!==src.imageSig)throw new Error('백업 이미지 내용 검증 실패');
-            }else if(/^[a-f0-9]{64}$/.test(identity.rgThumbHash||'')){
-              if(await rgSha256(data.thumb)!==identity.rgThumbHash)throw new Error('기존 대표 이미지 해시와 불일치');
-            }else {
-              if(!/^data:image\/(?:png|jpeg|jpg|webp|gif|bmp|avif);base64,/i.test(data.thumb))throw new Error('미리보기를 지원하지 않는 이미지 형식');
+            }else if(identity.rgHashConflict){
+              reasons.push('슬롯 '+main.slots[i].label+': 해시 충돌 보류 카드는 SHA-256 검증 없는 구형 백업으로 복구할 수 없음');continue;
+            }else if(!combinedExpected.length){
+              if(!isData(data.thumb))throw new Error('미리보기를 지원하지 않는 이미지 형식');
               if(!legacyCandidates.has(target))legacyCandidates.set(target,{target,thumb:data.thumb,identity,slot:main.slots[i].label});
               reasons.push('슬롯 '+main.slots[i].label+': 구형 백업이라 이미지 내용 검증 정보가 부족함 — 미리보기 후보');
               continue;
             }
             // A known original thumbnail hash is an additional identity check.
-            if(/^[a-f0-9]{64}$/.test(identity.rgThumbHash||'')&&await rgSha256(data.thumb)!==identity.rgThumbHash)throw new Error('현재 카드의 대표 이미지 해시와 불일치');
+            if(combinedExpected.length){
+              const actual=hex64(await rgSha256(data.thumb));
+              if(combinedExpected.some(h=>h!==actual))throw new Error('대표 이미지 해시와 불일치');
+            }
             found.set(target,{thumb:data.thumb,identity});
             log.push((target.title||target.fileName||target.id)+': 슬롯 '+main.slots[i].label+'에서 대표 이미지 검증 완료');
             break;
@@ -1076,7 +2082,10 @@
         }
         if(!found.has(target))log.push((target.title||target.fileName||target.id)+(legacyCandidates.has(target)?': 구형 후보 발견 — ':': 복구 못 함 — ')+reasons.join(' / '));
       }
-      const preview=[...legacyCandidates.values()].filter(candidate=>!found.has(candidate.target));
+      const isTargetStillEligible=(it,id)=>!!(it&&Array.isArray(state.items)&&state.items.includes(it)&&(it.thumb==null||it.thumb==='')&&it.thumbStripped&&it.id===id.id&&it.thumbKey===id.thumbKey&&it.rgThumbHash===id.rgThumbHash&&!!it.rgHashConflict===!!id.rgHashConflict&&rgSameOriginal(it,id));
+      const keep=(it,id)=>{if(isTargetStillEligible(it,id))return true;log.push((it.title||id.id)+': 조회 중 카드가 변경되어 적용 안 함');return false;};
+      const prune=()=>{for(const [it,hit] of found)if(!keep(it,hit.identity))found.delete(it);};
+      const preview=[...legacyCandidates.values()].filter(c=>!found.has(c.target)&&keep(c.target,c.identity));
       if(preview.length){
         setStatus('구형 백업 후보 '+preview.length+'장. 미리보기에서 사용할 이미지를 선택해줘.','loading');
         const selected=await rgChooseLegacyHeads(preview);
@@ -1087,21 +2096,27 @@
           }else log.push((candidate.target.title||candidate.identity.id)+': 구형 후보를 선택하지 않아 적용 안 함');
         }
       }
+      prune();
       if(found.size){
         releaseShield=rgRecoveryCommitShield();
         setStatus('복구 대상 대표 이미지 '+found.size+'장 로컬 저장 중…','loading');
         // Flush older queued writes before committing replacement copies.
         if(typeof savePromise!=='undefined')await savePromise;
+        prune();
+      }
+      if(found.size){
         await saveResultGalleryToIndexedDBNow();
         let filled=0;
         const next=state.items.map(it=>{
           const hit=found.get(it);
           if(!hit)return it;
-          if(it.thumb||!it.thumbStripped||it.id!==hit.identity.id||!rgSameOriginal(it,hit.identity)){
+          if(!isTargetStillEligible(it,hit.identity)){
             log.push((it.title||it.id)+': 조회 중 카드가 변경되어 적용 안 함');return it;
           }
           filled++;
-          return {...it,thumb:hit.thumb,thumbStripped:false};
+          const nextIt={...it,thumb:hit.thumb,thumbStripped:false};
+          if(it.rgHashConflict){delete nextIt.rgHashConflict;delete nextIt.thumbKey;delete nextIt.rgThumbHash;delete nextIt.rgThumbHashVersion;}
+          return nextIt;
         });
         if(filled){
           await idbReplaceItems(next);
@@ -1115,7 +2130,10 @@
       setStatus(log.join('\n')+'\n남은 저장 차단: '+report.issues.length+'카드 / '+report.missingCount+'이미지\n'+(report.issues.length?'복구하지 못한 항목은 아래 결과를 전달해줘.':'이제 Drive에 저장을 눌러줘.')+'\nDrive 백업은 변경하지 않았어.',report.issues.length?'err':'ok');
     }catch(e){
       setStatus((committed?'복구 저장 이후 오류: ':'부분 복구를 완료하지 못했어: ')+(e.message||e)+'\nDrive 백업과 기존 이미지 파일은 변경하지 않았어.','err');
-    }finally{releaseShield();rgDriveRecovering=false;}
+    }finally{
+      releaseShield();rgDriveRecovering=false;
+      try{window.rgDriveSaveBusy=false;if(typeof window.onResultGalleryDriveSaveEnd==='function')window.onResultGalleryDriveSaveEnd();}catch(_){}
+    }
   }
 
   function rgJsonEqual(a,b){
@@ -1198,15 +2216,19 @@
   // 진단 기록: 갤러리가 제공하는 통로로 단계와 그 순간의 힙 크기를 남긴다(개수만, 내용 없음). 실패해도 저장에는 영향 없음.
   function rgDriveDiag(event,fields){try{if(typeof window!=='undefined'&&typeof window.rgDriveDiag==='function')window.rgDriveDiag(event,fields||{});}catch(_){}}
   async function uploadDriveSlotRG(){
-    if(rgDriveUploading||rgDriveRecovering){setStatus('현재 Drive 저장이 완료될 때까지 기다려줘.','loading');return;}
+    if(typeof window!=='undefined'&&window.__memoStorageLocked){setStatus('저장소 불러오기가 완료되지 않았거나 실패해서 Drive 저장을 막았어. 새로고침 후 다시 시도해줘.','err');return;}
+    if(typeof importBusy!=='undefined'&&importBusy){setStatus('JSON 불러오기가 끝난 뒤 다시 시도해줘.','err');return;}
+    if(rgDriveUploading||rgDriveRecovering||rgDriveRestoring){setStatus('현재 Drive 작업이 완료될 때까지 기다려줘.','loading');return;}
     rgDriveUploading=true;
     try{window.rgDriveSaveBusy=true;}catch(_){}
     rgDriveDiag('drive.save.start',{cards:Array.isArray(state?.items)?state.items.length:0});
-    let mainWriteStarted=false,slotWriteStarted=false;
+    let mainWriteStarted=false,slotWriteStarted=false,createdSlotId='',observedId='',commit;
     const trackingWindow=typeof window!=='undefined'?window:null;
     let previousProgress,trackingProgress,previousStorageProgress,storageProgress;
     rgNetStats={retries:0,lastRetry:'',lastFailed:''};
     try{
+      const verifyExport=typeof rgVerifyInlineHashesForExport==='function'?rgVerifyInlineHashesForExport:(typeof trackingWindow?.rgVerifyInlineHashesForExport==='function'?trackingWindow.rgVerifyInlineHashesForExport:null);
+      if(verifyExport)await verifyExport(Array.isArray(state?.items)?state.items:[]);
       rgCheckImagesBeforeSave(Array.isArray(state?.items)?state.items:[]);
       setStatus('Drive 저장 준비 중...','loading');
       rgRecordSaveStage('로컬 캐시 준비',0,state.items?.length||0);
@@ -1223,6 +2245,24 @@
         trackingProgress=p=>setStatus(`로컬 이미지 변경 정보 준비 (${p.done}/${p.total})\n새 이미지 해시 계산 ${p.hashedImages}장`,'loading');
         trackingWindow.onResultGalleryTrackingProgress=trackingProgress;
       }
+      {
+        const before=Array.isArray(state?.items)?state.items:[];
+        rgCheckImagesBeforeSave(before);
+        if(before.some(it=>rgHasImageConflict(it)||(it.subs||[]).some(rgHasImageConflict)))throw new Error('이미지 해시 충돌 또는 인라인 형식 오류로 저장을 중단했어. 기존 백업은 그대로야.');
+        const ids=new Set();
+        for(const card of before){
+          const cid=rgNormCardId(card?.id);
+          if(!cid||ids.has(cid))throw new Error('카드 ID가 없거나 중복돼 있어. 저장을 중단했어.');
+          ids.add(cid);
+          const subIds=new Set();
+          for(const sub of (card.subs||[])){
+            const id=sub.id,sid=rgNormSubId(id);
+            if(id!=null&&id!==''&&(typeof id!=='string'||!id.trim()))throw new Error('보조 이미지 ID 형식이 올바르지 않아. 저장을 중단했어.');
+            if((!sid&&(sub.thumb||rgImgKey(sub)||rgDeclaredThumbKey(sub)))||subIds.has(sid))throw new Error('보조 이미지 ID가 없거나 중복돼 있어. 저장을 중단했어.');
+            if(sid)subIds.add(sid);
+          }
+        }
+      }
       if(typeof saveResultGalleryToIndexedDBNow==='function')await saveResultGalleryToIndexedDBNow();
       else if(typeof save==='function')save();
       // 로컬 저장 진행 연결은 여기서 해제한다. 저장 도중 다른 편집으로 로컬 저장이 다시 돌아도 Drive 단계 기록을 덮지 않게.
@@ -1234,35 +2274,74 @@
       // 메타는 사본, 큰 이미지 문자열은 참조만 유지하여 저장 중 편집과 분리한다.
       const collections=jsonClone(state.collections||[]);
       const items=(Array.isArray(state?.items)?state.items:[]).map(it=>({
-        meta:jsonClone(rgStripItem(it)),thumb:it.thumb||'',key:rgImgKey(it), // 썸네일 글자가 없으면 저장소 주소
+        meta:jsonClone(rgStripItem(it)),thumb:it.thumb!=null&&it.thumb!==''?it.thumb:'',key:rgImgKey(it)||rgDeclaredThumbKey(it), // 손상/누락된 thumbKey도 이미지 존재로 유지해 재업로드 우회 차단
         tracking:typeof trackingWindow?.getResultGalleryImageTracking==='function'?trackingWindow.getResultGalleryImageTracking(it):null,
-        subs:(it.subs||[]).map(s=>({id:s.id,thumb:s.thumb||'',key:rgImgKey(s)}))
+        subs:(it.subs||[]).map(s=>({id:s.id,thumb:s.thumb!=null&&s.thumb!==''?s.thumb:'',key:rgImgKey(s)||rgDeclaredThumbKey(s)}))
       }));
       rgDriveDiag('drive.save.prepared',{cards:items.length});
       // Recheck the snapshot after asynchronous local persistence.
-      rgCheckImagesBeforeSave(items.map(item=>({...item.meta,thumb:item.thumb,subs:(item.meta.subs||[]).map((sub,i)=>({...sub,thumb:item.subs[i]?.thumb||''}))})));
+      const snapshot=items.map(item=>({...item.meta,thumb:item.thumb,subs:item.subs.map((s,i)=>({...item.meta.subs?.[i],thumb:s.thumb}))}));
+      rgCheckImagesBeforeSave(snapshot);
+      const hasRaw=v=>v!=null&&v!==''&&!(typeof v==='string'&&!v.trim());
+      const isData=typeof rgIsDataUrl==='function'?rgIsDataUrl:v=>{if(typeof v!=='string')return false;let i=v.indexOf(','),n=0,p=0;if(i<13||!/^data:image\/[a-z0-9][a-z0-9.+-]*(?:;[a-z0-9.+-]+=[^;,]+)*;base64$/i.test(v.slice(0,i)))return false;while(++i<v.length){const c=v.charCodeAt(i);if(c===32||c===9||c===10||c===13)continue;n++;if(c===61){if(++p>2)return false}else if(p||!(c>=65&&c<=90||c>=97&&c<=122||c>=48&&c<=57||c===43||c===47))return false}return n>=4&&n%4===0};
+      const hex64=v=>typeof v==='string'&&/^[a-fA-F0-9]{64}$/.test(v)?v.toLowerCase():'';
+      const hasConflict=typeof rgHasImageConflict==='function'?rgHasImageConflict:img=>{
+        if(!img)return false;
+        const tk=hex64(img.thumbKey),rh=hex64(img.rgThumbHash);
+        return !!(img.rgHashConflict||(img.thumbStripped!==undefined&&typeof img.thumbStripped!=='boolean')||(img.thumb!=null&&img.thumb!==''&&!isData(img.thumb))||(hasRaw(img.thumbKey)&&!tk)||(hasRaw(img.rgThumbHash)&&!rh)||(tk&&rh&&tk!==rh));
+      };
+      if(snapshot.some(it=>hasConflict(it)||it.subs.some(hasConflict)))throw new Error('이미지 해시 충돌 또는 인라인 형식 오류로 저장을 중단했어. 기존 백업은 그대로야.');
       const cardIds=new Set();
       for(const item of items){
-        if(!item.meta.id||cardIds.has(item.meta.id))throw new Error('카드 ID가 없거나 중복돼 있어. 저장을 중단했어.');
-        cardIds.add(item.meta.id);
+        const cid=rgNormCardId(item.meta.id);
+        if(!cid||cardIds.has(cid))throw new Error('카드 ID가 없거나 중복돼 있어. 저장을 중단했어.');
+        cardIds.add(cid);
+        item.meta.id=cid;
         const subIds=new Set();
         for(const sub of item.subs){
-          if((sub.thumb||sub.key)&&(!sub.id||subIds.has(sub.id)))throw new Error('보조 이미지 ID가 없거나 중복돼 있어. 저장을 중단했어.');
-          if(sub.id)subIds.add(sub.id);
+          const hasRawId=sub.id!==undefined&&sub.id!==null&&sub.id!=='';
+          if(hasRawId&&(typeof sub.id!=='string'||!sub.id.trim()))throw new Error('보조 이미지 ID 형식이 올바르지 않아. 저장을 중단했어.');
+          const sid=rgNormSubId(sub.id);
+          if((sub.thumb||sub.key)&&!sid)throw new Error('보조 이미지 ID가 없거나 중복돼 있어. 저장을 중단했어.');
+          if(sid){
+            if(subIds.has(sid))throw new Error('보조 이미지 ID가 없거나 중복돼 있어. 저장을 중단했어.');
+            subIds.add(sid);
+          }
         }
       }
-      // v3: 저장 경로에서는 작은 색인만 읽는다. 큰 슬롯 파일은 파싱하지 않는다.
+      // v3: 미등록 슬롯과 실제 파일이 있는 손상 슬롯만 보호 검사한다.
       rgRecordSaveStage('Drive 색인 확인',0,items.length);
       setStatus('Drive 백업 색인 확인 중…','loading');
       const v3=await rgNetRetry('Drive 색인 읽기',()=>rgV3Load());
       const prevRef=new Map();let prevInfo=null,v2File=null;
+      if(v3.index||v3.hasOrphanSlots){
+        const curMaxGen=v3.index?rgV3MaxGeneration(v3):0;
+        for(const L of RG_V3_SLOTS){
+          if(v3.slotStates[L]!=='orphan'&&v3.slotStates[L]!=='broken')continue;
+          const all=v3.slotObservedAllIds?.[L];
+          const fids=Array.isArray(all)&&all.length?all:(v3.slotObservedIds[L]?[v3.slotObservedIds[L]]:[]);
+          for(const fid of fids)try{
+            const r=await rgNetRetry('슬롯 '+L+' 보호 확인',()=>{const seenCardIds=new Set();return rgStreamMainSlots(fid,{v3:true,onItem:async it=>{await rgValidateDriveV3Card(it,seenCardIds);}});});
+            const h=r?.header;
+            const validSlot=h?.kind==='result-gallery-drive-v3-slot'&&h?.version===3&&(typeof rgV3SlotName!=='function'||h?.appFile===rgV3SlotName(L))&&h.letter===L&&rgIsValidV3Gen(h.generation)&&typeof h.itemCount==='number'&&Number.isInteger(h.itemCount)&&h.itemCount>=0&&r.slots[0]?.count===h.itemCount&&(h.collections===undefined||Array.isArray(h.collections));
+            if(validSlot&&(!v3.index||Number(h.generation)>=curMaxGen)){
+              const pe=new Error('슬롯 '+L+'에 현재 색인에 반영되지 않은 최신 백업(세대 '+h.generation+')이 있어 덮어쓰기를 중단했어. 불러오기에서 "색인 재구성"을 먼저 실행해줘.');
+              pe.rgProtectAbort=true;throw pe;
+            }
+          }catch(e){
+            if(e?.rgProtectAbort)throw e;
+            const isConfirmedCorrupt=e instanceof SyntaxError||!!e?.rgSlotCorrupt;
+            if(!isConfirmedCorrupt||rgIsTransientOrAuthError(e))throw new Error('슬롯 '+L+'의 기존 파일 상태를 확인할 수 없어 덮어쓰기를 중단했어: '+(e?.message||e));
+          }
+        }
+        }
       if(v3.index){
-        for(const r of (Array.isArray(v3.index.ref)?v3.index.ref:[]))prevRef.set(r[0],{id:r[0],imageFileId:r[1],imageSig:r[2],rgImageRevision:r[3],rgTrackingVersion:r[4]});
+        for(const r of (Array.isArray(v3.index.ref)?v3.index.ref:[]))prevRef.set(r[0],{id:r[0],imageFileId:r[1],imageSig:r[2],rgImageRevision:r[3],rgTrackingVersion:r[4],imageStamp:r[5]||'',imageFormatVer:Number(r[6])||0,imageOwnerProof:typeof r[7]==='string'?r[7]:''});
         const latest=rgV3LatestValid(v3);
         if(latest)prevInfo={count:Number(latest.entry.itemCount)||0,savedAt:latest.entry.savedAt,label:'슬롯 '+latest.letter};
-        // 연결 복구: 최신 색인에 이미지 파일 연결이 빈 카드가 있으면, 이전 정상 슬롯을 한 카드씩 흘려 읽어
-        // '서명이 같은' 카드의 이미지 파일 연결만 가져온다(파일 존재는 아래 재사용 판단에서 다시 확인). 다시 올릴 양을 줄이기 위함.
-        const emptyIds=new Set([...prevRef.values()].filter(p=>!p.imageFileId&&p.imageSig).map(p=>p.id));
+        // 연결 복구: 원래 이미지가 없는 카드(emptySig)는 제외하고, 이미지가 있는데 연결만 빈 카드만 이전 슬롯에서 찾는다.
+        const emptyVisualSig=await rgStrongImageSig({thumb:'',subs:[]});
+        const emptyIds=new Set([...prevRef.values()].filter(p=>!p.imageFileId&&p.imageSig&&p.imageSig!==emptyVisualSig).map(p=>p.id));
         if(emptyIds.size&&latest){
           const older=RG_V3_SLOTS.filter(L=>L!==latest.letter&&v3.slotStates[L]==='ok').sort((a,b)=>Number(v3.index.slots[b].generation)-Number(v3.index.slots[a].generation));
           let filled=0;
@@ -1275,7 +2354,7 @@
               if(!it||!emptyIds.has(it.id)||!it.imageFileId)return;
               const p=prevRef.get(it.id);
               if(!p||p.imageSig!==it.imageSig)return; // 그림 구성이 같은 경우만
-              p.imageFileId=it.imageFileId;emptyIds.delete(it.id);filled++;
+              p.imageFileId=it.imageFileId;p.imageStamp=it.imageStamp||'';p.imageFormatVer=Number(it.rgImageFormatVer)||0;p.imageOwnerProof=typeof it.rgImageOwnerProof==='string'?it.rgImageOwnerProof:'';emptyIds.delete(it.id);filled++;
             },onProgress:read=>setStatus('이미지 연결이 빈 카드 '+(emptyIds.size+filled)+'장 · 이전 슬롯 '+L+'에서 찾는 중… '+rgMb(read)+(total?' / '+rgMb(total):'')+'\n찾음 '+filled+'장','loading')}));
           }
           rgDriveDiag('drive.save.ref-recover-end',{cards:filled,missing:emptyIds.size});
@@ -1288,7 +2367,7 @@
           const total=Number(v2File.size)||0,mb=n=>(n/1048576).toFixed(0)+'MB';
           const r2=await rgStreamMainSlots(v2File.id,{
             itemFilter:si=>si===0,
-            onItem:async it=>{if(it&&it.id)prevRef.set(it.id,{id:it.id,imageFileId:it.imageFileId,imageSig:it.imageSig,rgImageRevision:it.rgImageRevision,rgTrackingVersion:it.rgTrackingVersion});},
+            onItem:async it=>{if(it&&it.id)prevRef.set(it.id,{id:it.id,imageFileId:it.imageFileId,imageSig:it.imageSig,rgImageRevision:it.rgImageRevision,rgTrackingVersion:it.rgTrackingVersion,imageStamp:it.imageStamp||'',imageFormatVer:Number(it.rgImageFormatVer)||0,imageOwnerProof:typeof it.rgImageOwnerProof==='string'?it.rgImageOwnerProof:''});},
             onProgress:read=>setStatus('첫 v3 저장: 구형 백업에서 비교 정보 읽는 중… '+mb(read)+(total?' / '+mb(total):''),'loading')
           });
           if(r2.slots[0])prevInfo={count:r2.slots[0].count,savedAt:r2.slots[0].meta.savedAt,label:'구형 v2 최신 슬롯'};
@@ -1305,6 +2384,34 @@
       rgRecordSaveStage('Drive 파일 목록 확인',0,items.length);
       const existing=await rgNetRetry('Drive 이미지 파일 목록',()=>rgExistingImageIds());
       const checkpoint=rgCheckpointStore(v2File?v2File.id:'v3:'+rgV3IndexName());
+      const claimedIds=new Set();
+      const refFileOwners=new Map();
+      const markOwner=(fid,cid)=>{
+        if(!fid)return;
+        let s=refFileOwners.get(fid);
+        if(!s)refFileOwners.set(fid,s=new Set());
+        s.add(cid);
+      };
+      for(const p of prevRef.values())markOwner(p.imageFileId,p.id);
+      const preCheckpoints=new Map();
+      for(const it of items){
+        const d=checkpoint.get(it.meta.id);
+        if(d){preCheckpoints.set(it.meta.id,d);markOwner(d.id,it.meta.id);}
+      }
+      const rgImgOwnerProof=async(cardId,fileId,stamp,sig,fmtVer)=>{
+        if(!cardId||!fileId||!stamp||!sig||!(Number(fmtVer)>=4)||typeof rgSha256!=='function')return '';
+        return 'own:'+await rgSha256(JSON.stringify(['rg-img-owner-v4',String(cardId),String(fileId),String(stamp),String(sig),Number(fmtVer)]));
+      };
+      const rgImgFileNameConsistent=async(fileName,cardId,sig)=>{
+        if(typeof fileName!=='string'||!fileName)return true;
+        const sigHex=String(sig||'').startsWith('sha256:')?String(sig).slice(7):'';
+        if(!sigHex)return true;
+        const base=rgImgFileName(cardId).replace(/\.json$/,'');
+        const idTag=/[^a-zA-Z0-9_-]/.test(String(cardId||''))&&typeof rgSha256==='function'?'_'+(await rgSha256(String(cardId))).slice(0,12):'';
+        if(fileName===base+idTag+'_'+sigHex+'.json')return true;
+        return !/^rg_img_.+_[a-f0-9]{64}\.json$/i.test(fileName);
+      };
+      const isExclusiveOwner=(fid,cid)=>{const s=refFileOwners.get(fid);return !s||(s.size===1&&s.has(cid));};
       const mainItems=new Array(items.length);let uploaded=0,skipped=0,migrated=0,idx=0,cached=0,rehashedCards=0,resumed=0,checkpointed=0;
       let cursor=0,firstError=null,lastProgress=0;
       function progress(force=false){
@@ -1321,57 +2428,113 @@
         }
         meta.imagesStripped=true;meta.imageSig=sig;
         meta.imageHadVisual=!!(item.thumb||item.key)||item.subs.some(s=>s.thumb||s.key);
-        delete meta.imageUploadError;
-        if(!meta.imageHadVisual){meta.imageFileId='';mainItems[index]=meta;idx++;progress();return;}
+        delete meta.imageUploadError;delete meta.rgImageFormatVer;delete meta.rgImageOwnerProof;
+        const fmtVer=typeof RG_IMG_PAYLOAD_FMT_VER==='number'?RG_IMG_PAYLOAD_FMT_VER:4;
+        if(!meta.imageHadVisual){delete meta.rgImageOwnerProof;meta.imageFileId='';delete meta.imageStamp;mainItems[index]=meta;idx++;progress();return;}
         const sameRevision=tracked&&prev?.rgTrackingVersion===tracked.version&&prev.rgImageRevision===tracked.revision&&prev.imageSig===sig;
-        let reusable=prev&&prev.imageFileId&&existing.has(prev.imageFileId)&&(sameRevision||prev.imageSig===sig);
-        let reuseId=reusable?prev.imageFileId:'';
+        const curImgStamp=existing.stamps?.get?.(prev?.imageFileId)||'';
+        const hasVerifiedStamp=!!(prev?.imageStamp&&curImgStamp&&curImgStamp===prev.imageStamp);
+        const hasVerifiedFormat=Number(prev?.imageFormatVer)>=fmtVer;
+        const prevExclusive=!!(prev?.imageFileId&&isExclusiveOwner(prev.imageFileId,meta.id)&&!claimedIds.has(prev.imageFileId));
+        const expectedPrevProof=hasVerifiedStamp&&hasVerifiedFormat&&prev?.imageFileId?await rgImgOwnerProof(meta.id,prev.imageFileId,curImgStamp,sig,fmtVer):'';
+        const prevOwnerOk=!!(expectedPrevProof&&prev?.imageOwnerProof===expectedPrevProof);
+        const prevNameOk=prev?.imageFileId?await rgImgFileNameConsistent(existing.names?.get?.(prev.imageFileId)||'',meta.id,sig):false;
+        let reusable=prev&&prev.imageFileId&&existing.has(prev.imageFileId)&&hasVerifiedStamp&&hasVerifiedFormat&&prevExclusive&&prevOwnerOk&&prevNameOk&&(sameRevision||prev.imageSig===sig);
+        if(reusable)claimedIds.add(prev.imageFileId);
+        let reuseId=reusable?prev.imageFileId:'',reuseStamp=reusable?curImgStamp:'',reuseProof=reusable?expectedPrevProof:'';
+        const done=!reusable?(preCheckpoints.has(meta.id)?preCheckpoints.get(meta.id):checkpoint.get(meta.id)):null;
+        const doneExclusive=!!(done?.id&&isExclusiveOwner(done.id,meta.id)&&!claimedIds.has(done.id));
+        const doneStampMatch=!!(done&&done.sig===sig&&done.stamp&&existing.has(done.id)&&existing.stamps?.get?.(done.id)===done.stamp&&!(done.id===prev?.imageFileId&&prev.imageStamp&&!hasVerifiedStamp));
+        const doneHasFormat=Number(done?.fmtVer)>=fmtVer;
+        const expectedDoneProof=doneStampMatch&&doneHasFormat&&done?.id?await rgImgOwnerProof(meta.id,done.id,done.stamp,sig,fmtVer):'';
+        const doneOwnerOk=!!(expectedDoneProof&&done?.itemId===meta.id&&done?.ownerProof===expectedDoneProof);
+        const doneNameOk=doneStampMatch&&done?.id?await rgImgFileNameConsistent(existing.names?.get?.(done.id)||'',meta.id,sig):false;
+        if(!reusable&&doneStampMatch&&doneHasFormat&&doneExclusive&&doneOwnerOk&&doneNameOk){reusable=true;reuseId=done.id;reuseStamp=done.stamp;reuseProof=expectedDoneProof;claimedIds.add(done.id);resumed++;}
+        const verifyTargets=[];
         if(!reusable){
-          const done=checkpoint.get(meta.id);
-          if(done&&done.sig===sig&&done.stamp&&existing.has(done.id)&&existing.stamps.get(done.id)===done.stamp){
-            reusable=true;reuseId=done.id;resumed++;
+          if(prev?.imageFileId&&existing.has(prev.imageFileId)&&curImgStamp&&!claimedIds.has(prev.imageFileId)&&(!prev.imageStamp||(hasVerifiedStamp&&(!hasVerifiedFormat||!prevExclusive||!prevOwnerOk||!prevNameOk)))){
+            let sigMatches=prev.imageSig===sig;
+            if(!sigMatches&&prev.imageSig&&!String(prev.imageSig).startsWith('sha256:')){
+              const legSig=typeof rgLegacyItemImageSig==='function'?await rgLegacyItemImageSig(item):
+                (item.key||item.subs.some(s=>s&&s.key))&&typeof rgImgData==='function'?await (async()=>{
+                  const md=item.thumb||(item.key?await rgImgData(item):''),ps=[];
+                  for(const s of item.subs){
+                    const sd=s&&s.thumb?s.thumb:(s&&s.key?await rgImgData(s):'');
+                    ps.push(((s&&s.id)||'')+':'+sd.length);
+                  }
+                  return 'm:'+md.length+'|'+ps.join('|');
+                })():rgItemImageSig(item);
+              sigMatches=prev.imageSig===legSig;
+            }
+            if(sigMatches)verifyTargets.push({id:prev.imageFileId,beforeStamp:curImgStamp,fromCheckpoint:false});
           }
+          if(doneStampMatch&&!claimedIds.has(done.id)&&(!doneHasFormat||!doneExclusive||!doneOwnerOk||!doneNameOk)&&!verifyTargets.some(c=>c.id===done.id))
+            verifyTargets.push({id:done.id,beforeStamp:done.stamp,fromCheckpoint:true});
         }
-        if(!reusable&&prev?.imageFileId&&existing.has(prev.imageFileId)&&!String(prev.imageSig||'').startsWith('sha256:')&&prev.imageSig===rgItemImageSig(item)){
-          const beforeStamp=existing.stamps.get(prev.imageFileId)||'';
-          if(checkpoint.persistent&&!beforeStamp)throw new Error('Drive 파일의 변경 검증 정보를 받지 못해 재개 정보를 안전하게 남길 수 없어. 연결 후 다시 시도해줘.');
-          const legacy=await rgNetRetry('기존 이미지 파일 읽기',()=>readDriveFile(prev.imageFileId));
-          if(legacy.kind!=='result-gallery-item-images'||legacy.itemId!==meta.id)throw new Error('기존 이미지 파일의 카드 정보가 일치하지 않아. 저장을 중단했어.');
-          // Exact string equality, not length equality: no second image-hash pass is needed.
-          reusable=await rgSameImageContents(item,legacy);migrated++;
-          if(reusable){
-            reuseId=prev.imageFileId;
-            // Both version observations must agree: don't cache content read across a remote edit.
-            if(beforeStamp){
-              const afterStamp=await rgNetRetry('이미지 파일 상태 확인',()=>rgReadFileStamp(reuseId));
-              if(afterStamp!==beforeStamp)throw new Error('비교 중 Drive 이미지 파일이 변경됐어. 기존 백업을 유지하고 중단했어.');
-              checkpoint.put(meta.id,{id:reuseId,sig,stamp:afterStamp});
-              checkpointed++;
+        async function validImageBody(legacy){
+          return !!(legacy&&typeof legacy==='object'&&!Array.isArray(legacy)&&(Object.getPrototypeOf(legacy)===null||Object.getPrototypeOf(Object.getPrototypeOf(legacy))===null)&&legacy.kind==='result-gallery-item-images'&&legacy.itemId===meta.id&&
+             (!('thumb' in legacy)||legacy.thumb===undefined||legacy.thumb===''||isData(legacy.thumb))&&
+             (legacy.subs===undefined||(Array.isArray(legacy.subs)&&Array.from(legacy.subs).every(s=>s&&typeof s==='object'&&!Array.isArray(s)&&(!('id' in s)||s.id==null||typeof s.id==='string'||Number.isFinite(s.id))&&(!('thumb' in s)||s.thumb===undefined||s.thumb===''||isData(s.thumb)))))&&
+             await rgSameImageContents(item,legacy)&&(!String(sig||'').startsWith('sha256:')||await rgStrongImageSig(legacy)===sig));
+        }
+        for(const cand of verifyTargets){
+          if(claimedIds.has(cand.id))continue;
+          let legacy;
+          try{legacy=await rgNetRetry('기존 이미지 파일 읽기',()=>readDriveFile(cand.id));}
+          catch(e){if((typeof rgIsTransientOrAuthError==='function'&&rgIsTransientOrAuthError(e))||!(e instanceof SyntaxError))throw e;}
+          if(await validImageBody(legacy)){
+            const afterStamp=await rgNetRetry('이미지 파일 상태 확인',()=>rgReadFileStamp(cand.id));
+            if(cand.beforeStamp===afterStamp){
+              if(claimedIds.has(cand.id))continue;
+              claimedIds.add(cand.id);
+              reusable=true;reuseId=cand.id;reuseStamp=afterStamp;
+              const verifiedProof=await rgImgOwnerProof(meta.id,cand.id,afterStamp,sig,fmtVer);
+              reuseProof=verifiedProof;
+              if(cand.fromCheckpoint)resumed++;else migrated++;
+              checkpoint.put(meta.id,{id:reuseId,sig,stamp:afterStamp,fmtVer,itemId:meta.id,ownerProof:verifiedProof});checkpointed++;break;
             }
           }
         }
-        if(reusable){meta.imageFileId=reuseId;skipped++;}
+        if(reusable){meta.imageFileId=reuseId;meta.imageStamp=reuseStamp||curImgStamp||'';meta.rgImageFormatVer=fmtVer;if(reuseProof)meta.rgImageOwnerProof=reuseProof;skipped++;}
         else{
           // 올릴 때만 썸네일 글자를 만든다(카드에 없으면 저장소에서 읽음). 파일 형식은 예전과 같다.
           const mainData=(item.thumb||item.key)?await rgImgData(item):'';
-          if((item.thumb||item.key)&&!mainData)throw new Error('썸네일 저장소에서 대표 이미지를 읽지 못해 저장을 중단했어. 기존 백업은 그대로야.');
+          if((item.thumb||item.key)&&!isData(mainData))throw new Error('썸네일 저장소에서 대표 이미지를 읽지 못해 저장을 중단했어. 기존 백업은 그대로야.');
           const subsData=[];
           for(const s of item.subs){
             if(!(s.thumb||s.key))continue;
             const d=await rgImgData(s);
-            if(!d)throw new Error('썸네일 저장소에서 보조 이미지를 읽지 못해 저장을 중단했어. 기존 백업은 그대로야.');
+            if(!isData(d))throw new Error('썸네일 저장소에서 보조 이미지를 읽지 못해 저장을 중단했어. 기존 백업은 그대로야.');
             subsData.push({id:s.id,thumb:d});
           }
           const imgPayload={version:1,kind:'result-gallery-item-images',itemId:meta.id,thumb:mainData,subs:subsData};
-          const name=rgImgFileName(meta.id).replace(/\.json$/,'')+'_'+sig.slice(7)+'.json';
-          const written=await rgNetRetryCreate('새 이미지 파일 업로드',name,()=>writeDriveFile(null,imgPayload,name));
+          if(String(sig||'').startsWith('sha256:')&&(await rgStrongImageSig(imgPayload))!==sig)throw new Error('업로드할 이미지 내용과 검증 서명이 일치하지 않아 저장을 중단했어. 기존 백업은 그대로야.');
+          const idTag=/[^a-zA-Z0-9_-]/.test(String(meta.id||''))&&typeof rgSha256==='function'?'_'+(await rgSha256(String(meta.id))).slice(0,12):'';
+          const name=rgImgFileName(meta.id).replace(/\.json$/,'')+idTag+'_'+sig.slice(7)+'.json';
+          const written=await rgNetRetryCreate('새 이미지 파일 업로드',name,()=>writeDriveFile(null,imgPayload,name),existing,async candMeta=>{
+            if(!candMeta?.id||claimedIds.has(candMeta.id))return false;
+            const beforeStamp=rgDriveFileStamp(candMeta);
+            if(!beforeStamp||typeof readDriveFile!=='function'||typeof rgSameImageContents!=='function'||typeof rgReadFileStamp!=='function')return false;
+            let body;
+            try{body=await readDriveFile(candMeta.id);}
+            catch(e){
+              if((typeof rgIsTransientOrAuthError==='function'&&rgIsTransientOrAuthError(e))||!(e instanceof SyntaxError))throw e;
+              return false;
+            }
+            if(!await validImageBody(body))return false;
+            const afterStamp=await rgReadFileStamp(candMeta.id);
+            return !!(afterStamp&&afterStamp===beforeStamp);
+          });
           if(!written?.id)throw new Error('새 이미지 파일 ID를 확인하지 못했어.');
-          meta.imageFileId=written.id;uploaded++;
+          claimedIds.add(written.id);
+          meta.imageFileId=written.id;meta.rgImageFormatVer=fmtVer;uploaded++;
           // Persist a completed upload too, so a later main-file failure doesn't repeat it.
           // Metadata from the upload response describes the exact write, without a racing read.
-          const stamp=rgDriveFileStamp(written);
+          const stamp=rgDriveFileStamp(written);meta.imageStamp=stamp||'';
           if(checkpoint.persistent&&!stamp)throw new Error('업로드는 완료됐지만 파일 변경 검증 정보를 받지 못했어. 기존 메인 백업은 유지돼.');
-          if(stamp){checkpoint.put(meta.id,{id:written.id,sig,stamp});checkpointed++;}
+          const uploadProof=stamp?await rgImgOwnerProof(meta.id,written.id,stamp,sig,fmtVer):'';
+          if(uploadProof)meta.rgImageOwnerProof=uploadProof;
+          if(stamp){checkpoint.put(meta.id,{id:written.id,sig,stamp,fmtVer,itemId:meta.id,ownerProof:uploadProof});checkpointed++;}
         }
         mainItems[index]=meta;idx++;progress();
       }
@@ -1384,42 +2547,121 @@
       await Promise.all(Array.from({length:Math.min(3,items.length)},()=>worker()));
       progress(true);
       if(firstError)throw firstError;
+      const finalImgIds=new Set();
+      for(const m of mainItems){
+        if(m&&m.imageFileId){
+          if(finalImgIds.has(m.imageFileId))throw new Error('서로 다른 카드에 같은 이미지 파일 ID가 중복 연결돼 저장을 중단했어. 기존 백업은 그대로야.');
+          finalImgIds.add(m.imageFileId);
+        }
+      }
       const savedAt=nowIso();
-      const generation=rgV3MaxGeneration(v3)+1;
+      const prevMaxGen=rgV3MaxGeneration(v3);
+      if(!Number.isSafeInteger(prevMaxGen)||prevMaxGen<0||prevMaxGen>=Number.MAX_SAFE_INTEGER-1)throw new Error('Drive 백업 세대 번호가 안전 정수 범위를 벗어나 저장을 중단했어.');
+      const generation=prevMaxGen+1;
       const slotHeader={version:3,kind:'result-gallery-drive-v3-slot',appFile:rgV3SlotName(target),letter:target,generation,savedAt,device:deviceName(),app:appLabel(),itemCount:mainItems.length,collections};
       rgRecordSaveStage('슬롯 '+target+' 본문 구성',0,mainItems.length);
       const slotBlob=await rgV3SlotBlob(slotHeader,mainItems,target);
-      // 대상 자리 파일: 색인에 있는 ID가 살아 있으면 그 파일을 덮어쓰고, 없으면 이름으로 찾고, 그래도 없으면 새로 만든다.
-      let slotFileId=v3.index?.slots?.[target]?.fileId||'';
-      if(slotFileId){try{await rgNetRetry('슬롯 '+target+' 파일 확인',()=>rgReadFileStamp(slotFileId));}catch(_){slotFileId='';}}
-      if(!slotFileId){const f=await rgNetRetry('슬롯 '+target+' 파일 찾기',()=>findDriveFileByName(rgV3SlotName(target)));slotFileId=f?.id||'';}
+      // 슬롯을 덮어쓰기 전에 색인이 다른 탭/기기에서 변경되지 않았는지 먼저 확인한다.
+      commit=await acquireDriveCommit();
+      rgRecordSaveStage('슬롯 쓰기 전 색인 확인',idx,items.length);
+      await rgNetRetry('슬롯 쓰기 전 색인 확인',()=>rgV3CheckUnchanged(v3));
+      // 대상 자리 파일: 로드 시점 관측 파일 ID·스탬프와 현재 상태를 엄격히 대조하며, 존재하는 파일의 스탬프 누락도 거부한다.
+      const prevSlotEntry=v3.index?.slots?.[target]||null;
+      observedId=(v3.slotObservedIds&&target in v3.slotObservedIds)?(v3.slotObservedIds[target]||''):(prevSlotEntry?.fileId||'');
+      const observedStamp=(v3.slotObservedStamps&&target in v3.slotObservedStamps)?(v3.slotObservedStamps[target]||''):'';
+      const oldSlotId=observedId||prevSlotEntry?.fileId||'';
+      const checkTargetStampBeforeWrite=async()=>{
+        await rgV3CheckUnchanged(v3);
+        let curId=oldSlotId;
+        let curTargetStamp='';
+        if(curId){
+          try{curTargetStamp=(await rgReadFileStamp(curId))||'';}
+          catch(err){if(rgIsTransientOrAuthError(err))throw rgV3NetUnknown('Drive 슬롯 '+target+' 파일 확인을',err);curId='';curTargetStamp='';}
+        }
+        if(!curId){
+          const f=await findDriveFileByName(rgV3SlotName(target));
+          if(f&&f.id){
+            curId=f.id;
+            curTargetStamp=(await rgReadFileStamp(f.id))||'';
+          }
+        }
+        if(curId&&!curTargetStamp){
+          
+          throw new Error('Drive 슬롯 '+target+' 파일의 변경 검증 정보를 받지 못해 덮어쓰기를 중단했어. 기존 백업은 그대로야.');
+        }
+        if(curId!==observedId||curTargetStamp!==observedStamp){
+          
+          throw new Error('다른 기기나 탭에서 슬롯 '+target+' 파일이 이미 생성 또는 변경돼 저장을 중단했어. 기존 백업은 그대로야.');
+        }
+        
+        return null;
+      };
+      await rgNetRetry('슬롯 '+target+' 파일 확인',()=>checkTargetStampBeforeWrite());
       setStatus('슬롯 '+target+' 저장 중… ('+formatBytes(slotBlob.size)+')\n새 이미지 파일 '+uploaded+' · 기존 재사용 '+skipped,'loading');
       rgRecordSaveStage('Drive 슬롯 '+target+' 저장',idx,items.length);
       slotWriteStarted=true;
-      const writtenSlot=await rgWriteMainBlobRetry('슬롯 '+target+' 저장',slotFileId||null,slotBlob,rgV3SlotName(target));
+      const writtenSlot=await rgWriteMainBlobRetry('슬롯 '+target+' 저장',null,slotBlob,rgV3SlotName(target),async()=>{
+        await rgV3CheckUnchanged(v3);
+        const curF=await findDriveFileByName(rgV3SlotName(target));
+        if(curF?.id&&curF.id!==observedId){
+          if(await rgVerifyMainBlob(curF.id,slotBlob))return {id:curF.id,name:rgV3SlotName(target)};
+          throw new Error('다른 기기나 탭에서 슬롯 '+target+' 파일이 이미 생성돼 저장을 중단했어. 기존 백업은 그대로야.');
+        }
+        return null;
+      });
       if(!writtenSlot?.id)throw new Error('슬롯 '+target+' 파일 ID를 확인하지 못했어.');
+      createdSlotId=writtenSlot.id;
+      const stampBeforeVerify=rgDriveFileStamp(writtenSlot)||await rgNetRetry('슬롯 '+target+' 사전 상태 확인',()=>rgReadFileStamp(writtenSlot.id));
+      if(!stampBeforeVerify)throw new Error('슬롯 '+target+' 파일의 사전 변경 검증 정보를 받지 못했어.');
       rgRecordSaveStage('슬롯 '+target+' 저장 후 내용 검증',idx,items.length);
       if(!await rgNetRetry('슬롯 '+target+' 검증',()=>rgVerifyMainBlob(writtenSlot.id,slotBlob)))throw new Error('슬롯 '+target+' 저장 후 검증 내용이 일치하지 않아.');
       const slotStamp=await rgNetRetry('슬롯 '+target+' 상태 확인',()=>rgReadFileStamp(writtenSlot.id));
-      if(!slotStamp)throw new Error('슬롯 '+target+' 파일의 변경 검증 정보를 받지 못했어.');
+      if(!slotStamp||slotStamp!==stampBeforeVerify)throw new Error('슬롯 '+target+' 저장 검증 중 파일이 변경돼 색인 확정을 중단했어. 기존 백업은 그대로야.');
       // 커밋: 검증을 통과한 뒤에만 색인을 바꾼다.
       rgRecordSaveStage('색인 변경 확인',idx,items.length);
       await rgNetRetry('색인 변경 확인',()=>rgV3CheckUnchanged(v3));
       const newIndex={version:3,kind:'result-gallery-drive-v3-index',appFile:rgV3IndexName(),updatedAt:nowIso(),latest:target,slots:{},
-        ref:mainItems.map(m=>[m.id,m.imageFileId||'',m.imageSig||'',m.rgImageRevision??null,m.rgTrackingVersion??null])};
+        ref:mainItems.map(m=>[m.id,m.imageFileId||'',m.imageSig||'',m.rgImageRevision??null,m.rgTrackingVersion??null,m.imageStamp||'',m.rgImageFormatVer||0,m.rgImageOwnerProof||''])};
       for(const L of RG_V3_SLOTS)newIndex.slots[L]=v3.index?.slots?.[L]||null;
       newIndex.slots[target]={fileId:writtenSlot.id,generation,savedAt,device:slotHeader.device,app:slotHeader.app,itemCount:mainItems.length,bytes:slotBlob.size,stamp:slotStamp};
       const indexBlob=new Blob([JSON.stringify(newIndex)],{type:'application/json'});
       rgRecordSaveStage('색인 저장',idx,items.length);
+      await commit.verify();
+      await rgNetRetry('색인 쓰기 직전 변경 확인',()=>rgV3CheckUnchanged(v3));
       mainWriteStarted=true;
-      const writtenIndex=await rgWriteMainBlobRetry('색인 저장',v3.indexFile?.id||null,indexBlob,rgV3IndexName());
+      const writtenIndex=await rgWriteMainBlobRetry('색인 저장',v3.indexFile?.id||null,indexBlob,rgV3IndexName(),async()=>{
+        try{await rgV3CheckUnchanged(v3);return null;}
+        catch(e){
+          const curI=v3.indexFile?.id?v3.indexFile:(await findDriveFileByName(rgV3IndexName()));
+          if(curI?.id&&await rgVerifyMainBlob(curI.id,indexBlob))return {id:curI.id,name:rgV3IndexName()};
+          throw e;
+        }
+      });
       if(!writtenIndex?.id||!await rgNetRetry('색인 검증',()=>rgVerifyMainBlob(writtenIndex.id,indexBlob)))throw new Error('색인 저장 후 검증 내용이 일치하지 않아.');
-      let backupNote='';
+      let backupNote='',backupSavedOk=false;
       try{
+        rgRecordSaveStage('예비 색인 변경 확인',idx,items.length);
+        await rgNetRetry('예비 색인 변경 확인',()=>rgV3CheckBackupUnchanged(v3));
         rgRecordSaveStage('예비 색인 저장',idx,items.length);
-        const wb=await rgWriteMainBlobRetry('예비 색인 저장',v3.backupFile?.id||null,indexBlob,rgV3IndexBackupName());
+        await commit.verify();
+        const wb=await rgWriteMainBlobRetry('예비 색인 저장',v3.backupFile?.id||null,indexBlob,rgV3IndexBackupName(),async()=>{
+          try{await rgV3CheckBackupUnchanged(v3);return null;}
+          catch(e){
+            const curB=v3.backupFile?.id?v3.backupFile:(await findDriveFileByName(rgV3IndexBackupName()));
+            if(curB?.id&&await rgVerifyMainBlob(curB.id,indexBlob))return {id:curB.id,name:rgV3IndexBackupName()};
+            throw e;
+          }
+        });
         if(!wb?.id||!await rgNetRetry('예비 색인 검증',()=>rgVerifyMainBlob(wb.id,indexBlob)))throw new Error('검증 내용 불일치');
+        backupSavedOk=true;
       }catch(be){backupNote='\n예비 색인 저장은 실패했어. 다음 저장 때 다시 써: '+((be&&be.message)||be);}
+      if((await findDriveFileByName(rgV3IndexName()))?.id!==writtenIndex.id||
+         !await rgNetRetry('최종 색인 확인',()=>rgVerifyMainBlob(writtenIndex.id,indexBlob)))
+        throw new Error('저장 중 다른 기기에서 색인을 변경했어. 백업 목록을 다시 확인해줘.');
+      if(backupSavedOk&&oldSlotId&&oldSlotId!==writtenSlot.id&&observedStamp)try{
+        const curOldSt=await rgReadFileStamp(oldSlotId);
+        if(curOldSt===observedStamp&&!(await rgIsSlotIdReferenced(oldSlotId)))await driveFetch(DRIVE_API+'/'+encodeURIComponent(oldSlotId),{method:'DELETE'});
+      }catch(_){}
       const kept=RG_V3_SLOTS.filter(L=>newIndex.slots[L]).map(L=>L+'(세대 '+newIndex.slots[L].generation+')').join(' · ');
       setStatus('Drive 저장 완료!\n슬롯 '+target+' · 세대 '+generation+' · '+rgFormatSavedAt(savedAt)+' · 카드 '+mainItems.length+'장 · '+formatBytes(slotBlob.size)+'\n보관 중인 슬롯: '+kept+'\n새 이미지 파일 '+uploaded+' · 기존 재사용 '+skipped+'\n저장된 해시 재사용 '+cached+'카드 · 전체 해시 계산 '+rehashedCards+'카드\n중단 전 작업 재사용 '+resumed+'카드\n검증 OK'+(migrated?' · 기존 형식 내용 비교 '+migrated+'개':'')+(v2File?'\n구형 v2 백업은 그대로 보존했어.':'')+backupNote,'ok');
       safeToast('☁️ Drive 저장 완료 · 슬롯 '+target+' (세대 '+generation+')'+(rgNetStats&&rgNetStats.retries?' · 네트워크 재시도 '+rgNetStats.retries+'회':''));
@@ -1427,6 +2669,10 @@
       rgDriveDiag('drive.save.end',{cards:items.length,uploaded,skipped});
       rgDriveHistoryResolve();
     }catch(e){
+      if(!mainWriteStarted&&createdSlotId&&createdSlotId!==observedId)try{
+        const referenced=await rgIsSlotIdReferenced(createdSlotId);
+        if(!referenced)await driveFetch(DRIVE_API+'/'+encodeURIComponent(createdSlotId),{method:'DELETE'});
+      }catch(_){}
       rgDriveDiag('drive.save.error',{cards:state.items?.length||0});
       if(!(e&&e.rgUserCancel))try{
         const st=rgLsGet('rg_drive_last_stage_v1',null);
@@ -1435,6 +2681,7 @@
       }catch(_){}
       setStatus((mainWriteStarted?'Drive 색인 저장 결과를 확인하지 못했어. 백업 목록을 다시 확인해줘.':slotWriteStarted?'Drive 저장을 중단했어. 백업 색인은 바꾸지 않았어. 쓰던 가장 오래된 슬롯은 다음 저장 때 다시 써.':'Drive 저장을 중단했어. 기존 백업은 변경하지 않았어.')+'\n'+(e.message||e)+'\n기존 이미지 파일과 로컬 데이터는 삭제하지 않았어. 완료한 작업의 재개 정보가 있으면 재연결 후 다시 저장할 때 재사용해.','err');
     }finally{
+      if(commit)await commit.release();
       if(trackingProgress&&trackingWindow.onResultGalleryTrackingProgress===trackingProgress)trackingWindow.onResultGalleryTrackingProgress=previousProgress;
       if(storageProgress&&trackingWindow.onResultGalleryStorageProgress===storageProgress)trackingWindow.onResultGalleryStorageProgress=previousStorageProgress;
       rgDriveUploading=false;
@@ -1442,8 +2689,34 @@
     }
   }
 
-  async function applyDriveStateRG(slot){
-    if(rgDriveRecovering)throw new Error("대표 이미지 복구가 진행 중이야. 완료 후 다시 시도해줘.");
+  async function applyDriveStateRG(slot,opts){
+    const isData=typeof rgIsDataUrl==='function'?rgIsDataUrl:v=>{if(typeof v!=='string')return false;let i=v.indexOf(','),n=0,p=0;if(i<13||!/^data:image\/[a-z0-9][a-z0-9.+-]*(?:;[a-z0-9.+-]+=[^;,]+)*;base64$/i.test(v.slice(0,i)))return false;while(++i<v.length){const c=v.charCodeAt(i);if(c===32||c===9||c===10||c===13)continue;n++;if(c===61){if(++p>2)return false}else if(p||!(c>=65&&c<=90||c>=97&&c<=122||c>=48&&c<=57||c===43||c===47))return false}return n>=4&&n%4===0};
+    const hasAny=v=>v!=null&&v!=='',hasRawHash=v=>hasAny(v)&&!(typeof v==='string'&&!v.trim()),norm64=v=>typeof v==='string'&&/^[a-f0-9]{64}$/i.test(v)?v.toLowerCase():'';
+    const hasConflict=img=>{if(!img||typeof img!=='object')return false;const tk=norm64(img.thumbKey),rh=norm64(img.rgThumbHash);return !!(img.rgHashConflict||(img.thumbStripped!==undefined&&typeof img.thumbStripped!=='boolean')||(hasAny(img.thumb)&&!isData(img.thumb))||(hasRawHash(img.thumbKey)&&!tk)||(hasRawHash(img.rgThumbHash)&&!rh)||(tk&&rh&&tk!==rh))};
+    if(rgDriveUploading||rgDriveRecovering||rgDriveRestoring)throw new Error("진행 중인 Drive 작업이 끝나고 다시 시도해줘.");
+    rgDriveRestoring=true;
+    try{window.rgDriveSaveBusy=true;}catch(_){}
+    try{
+    const startItemsRef=state.items;
+    const fastHash64=str=>{
+      let h1=0x811c9dc5,h2=0x01000193;
+      for(let i=0;i<str.length;i++){
+        const c=str.charCodeAt(i);
+        h1=Math.imul(h1^c,0x01000193)>>>0;
+        h2=Math.imul(h2^((c<<3)^i),0x85ebca6b)>>>0;
+      }
+      return h1.toString(16).padStart(8,'0')+h2.toString(16).padStart(8,'0');
+    };
+    const digestList=list=>{
+      try{
+        const s=JSON.stringify(Array.isArray(list)?list:[],(k,v)=>typeof v==='string'&&v.length>256?'#s:'+v.length+':'+fastHash64(v):v);
+        return s.length+':'+fastHash64(s);
+      }catch(_){return '';}
+    };
+    const startItemsSig=digestList(state.items);
+    const readRgRevSafe=()=>{try{return typeof localStorage!=='undefined'?(localStorage.getItem('result_gallery_rev_v1')||''):'';}catch(_){return '';}};
+    const startRev=(opts&&Object.prototype.hasOwnProperty.call(opts,'expectedStartRev'))?opts.expectedStartRev:readRgRevSafe();
+    if(readRgRevSafe()!==startRev)throw new Error('Drive 복원 확인 중 다른 탭에서 갤러리가 변경돼 덮어쓰기를 중단했어. 새로고침 후 다시 확인해줘.');
     rgDriveDiag('drive.restore.start',{cards:Number(slot?.itemCount)||0});
     const items=(slot&&Array.isArray(slot.items))?slot.items:[];
     // 복원 전, 현재 로컬 항목에서 id -> {thumb, 보조 thumb 맵, sig}를 만든다.
@@ -1451,29 +2724,113 @@
     const localMap={};
     const curItems=(state&&Array.isArray(state.items))?state.items:[];
     curItems.forEach(li=>{
-      if(!li||!li.id)return;
-      const subT={};
+      if(!li||!li.id||[li,...(Array.isArray(li.subs)?li.subs:[])].some(hasConflict))return;
+      const subT=Object.create(null);
       // 값은 썸네일 글자 또는 {k:저장소 주소}(카드에 글자가 없을 때)
-      (Array.isArray(li.subs)?li.subs:[]).forEach(s=>{ if(s&&s.id&&s.thumb) subT[s.id]=s.thumb; else if(s&&s.id&&rgImgKey(s)) subT[s.id]={k:rgImgKey(s)}; });
-      localMap[li.id]={thumb:li.thumb||(rgImgKey(li)?{k:rgImgKey(li)}:''), subThumbs:subT, imageSource:li};
+      let unkeyedVisualSubCount=0, dupVisualSubId=false;
+      (Array.isArray(li.subs)?li.subs:[]).forEach(s=>{
+        if(!s||!(s.thumb||rgImgKey(s)))return;
+        const sid=rgNormSubId(s.id);
+        if(!sid){unkeyedVisualSubCount++;return;}
+        if(sid in subT){dupVisualSubId=true;return;}
+        subT[sid]=s.thumb||{k:rgImgKey(s)};
+      });
+      localMap[li.id]={thumb:li.thumb||(rgImgKey(li)?{k:rgImgKey(li)}:''), subThumbs:subT, unkeyedVisualSubCount, dupVisualSubId, imageSource:li};
     });
 
-    // 항목의 껍데기 subs에 thumb 맵(id→dataUrl)을 입힌다. 못 입힌 쪽은 thumbStripped 껍데기로 남겨
-    // 앱의 기존 "원본 PNG 드롭 시 자동 매칭" 경로로 나중에 채울 수 있게 한다.
-    function dressItem(item, mainThumb, subThumbMap){
+    // 항목의 껍데기 subs에 thumb 맵(id→dataUrl)을 입힌다.
+    // 원래 이미지가 없던 카드/보조(expectVisual=false)에는 thumbStripped=false를 유지해 이후 Drive 저장이 차단되지 않게 한다.
+    const countInlineUnkeyedSubs=targetItem=>(Array.isArray(targetItem?.subs)?targetItem.subs:[]).filter(s=>s&&!rgNormSubId(s.id)&&typeof s.thumb==='string'&&s.thumb.length>0).length;
+    const countUnkeyedEmptySubs=targetItem=>(Array.isArray(targetItem?.subs)?targetItem.subs:[]).filter(s=>s&&!rgNormSubId(s.id)&&!(typeof s.thumb==='string'&&s.thumb.length>0)&&!rgDeclaredThumbKey(s)&&s.thumbStripped!==true).length;
+    const assertUniqueItemSubIds=targetItem=>{
+      if(!Array.isArray(targetItem?.subs))return;
+      const seen=new Set();
+      for(const s of targetItem.subs){
+        if(!s||typeof s!=='object')continue;
+        if('id' in s&&s.id!==undefined&&s.id!==null&&typeof s.id!=='string'&&!(typeof s.id==='number'&&Number.isFinite(s.id))){
+          throw new Error('백업 카드의 보조 이미지 ID 형식이 올바르지 않아 복원을 중단했어. 로컬 데이터는 아직 변경하지 않았어.');
+        }
+        const sid=rgNormSubId(s.id);
+        if(!sid)continue;
+        if(seen.has(sid))throw new Error('백업 카드에 중복된 보조 이미지 ID가 있어 복원을 중단했어. 로컬 데이터는 아직 변경하지 않았어.');
+        seen.add(sid);
+      }
+    };
+    const verifySubMapApplied=(targetItem,subMap)=>{
+      assertUniqueItemSubIds(targetItem);
+      const mapKeys=Object.keys(subMap||{}).filter(k=>!!subMap[k]);
+      if(!mapKeys.length)return;
+      const itemSubIds=new Set((Array.isArray(targetItem.subs)?targetItem.subs:[]).map(s=>rgNormSubId(s?.id)).filter(Boolean));
+      const missingKey=mapKeys.find(sid=>!itemSubIds.has(String(sid)));
+      if(missingKey!==undefined)throw new Error('백업의 보조 이미지 ID가 카드 정보와 일치하지 않아 복원을 중단했어. 로컬 데이터는 아직 변경하지 않았어.');
+    };
+    const ensureVisualSubIds=targetItem=>{
+      if(!Array.isArray(targetItem?.subs))return;
+      const used=new Set(targetItem.subs.map(s=>rgNormSubId(s?.id)).filter(Boolean));
+      targetItem.subs.forEach((s,si)=>{
+        if(!s||typeof s!=='object')return;
+        const sid=rgNormSubId(s.id);
+        if(sid){s.id=sid;return;}
+        if(s.thumb||s.thumbKey||s.thumbStripped){
+          let nid='sub_leg_'+si;
+          while(used.has(nid))nid+='_';
+          s.id=nid;
+          used.add(nid);
+        }else if('id' in s&&s.id!==undefined){
+          delete s.id;
+        }
+      });
+    };
+    const rgHex64=v=>typeof v==='string'&&/^[a-fA-F0-9]{64}$/.test(v)?v.toLowerCase():'';
+    const assertOneExpectedHash=async (obj,val,label)=>{
+      const exp=[...new Set([obj?.thumbKey,obj?.rgThumbHash].map(rgHex64).filter(Boolean))];
+      if(exp.length>1)throw new Error(label+'의 이미지 검증 해시(thumbKey/rgThumbHash)가 서로 일치하지 않아 복원을 중단했어. 로컬 데이터는 아직 변경하지 않았어.');
+      if(exp.length!==1)return;
+      if(typeof val==='string'&&val){
+        const actual=rgHex64(await rgSha256(val));
+        if(actual!==exp[0])throw new Error(label+'가 카드의 기존 이미지 해시(thumbKey/rgThumbHash)와 일치하지 않아 복원을 중단했어. 로컬 데이터는 아직 변경하지 않았어.');
+      }else if(val&&val.k){
+        if(rgHex64(val.k)!==exp[0])throw new Error(label+'의 저장소 해시가 카드의 기존 이미지 해시와 일치하지 않아 복원을 중단했어. 로컬 데이터는 아직 변경하지 않았어.');
+      }else throw new Error(label+'의 기대 이미지 해시(thumbKey/rgThumbHash)가 선언돼 있지만 실제 이미지 데이터가 누락돼 복원을 중단했어. 로컬 데이터는 아직 변경하지 않았어.');
+    };
+    const assertCardExpectedHashes=async (targetItem,mainVal,subMap,preserveInline,fallbackSubKeys)=>{
+      await assertOneExpectedHash(targetItem,mainVal,'대표 이미지');
+      const subs=Array.isArray(targetItem?.subs)?targetItem.subs:[];
+      for(let si=0;si<subs.length;si++){
+        const s=subs[si];
+        if(!s||typeof s!=='object')continue;
+        const sid=rgNormSubId(s.id);
+        const mapped=sid&&subMap?subMap[sid]:'';
+        const inlineSub=(preserveInline&&typeof s.thumb==='string'&&s.thumb)?s.thumb:'';
+        const fallbackKey=(Array.isArray(fallbackSubKeys)&&fallbackSubKeys[si])?fallbackSubKeys[si]:'';
+        const val=inlineSub||mapped||fallbackKey;
+        await assertOneExpectedHash(s,val,'보조 이미지');
+      }
+    };
+    function dressItem(item, mainThumb, subThumbMap, markEmptyStripped=false, preserveInline=false, fallbackSubKeys=null){
       let miss=0;
-      // v: 썸네일 글자 → 카드에 넣음 / {k:주소} → 글자 없이 주소로 연결 / 없음 → 껍데기
+      // v: 썸네일 글자 → 카드에 넣음 / {k:주소} → 글자 없이 주소로 연결 / 없음 → 상태 반영
       const put=(o,v)=>{
         if(typeof v==='string'&&v){ o.thumb=v; o.thumbStripped=false; return 0; }
         if(v&&v.k){ delete o.thumb; o.thumbKey=v.k; o.thumbStripped=false; return 0; }
-        delete o.thumb; o.thumbStripped=true; return 1;
+        delete o.thumb; delete o.thumbKey;
+        o.thumbStripped=!!markEmptyStripped;
+        return markEmptyStripped?1:0;
       };
       miss+=put(item,mainThumb);
-      item.subs=(Array.isArray(item.subs)?item.subs:[]).map(s=>{
+      item.subs=(Array.isArray(item.subs)?item.subs:[]).map((s,si)=>{
         const sub=Object.assign({},s);
-        miss+=put(sub,sub.id?subThumbMap[sub.id]:'');
+        const sid=rgNormSubId(sub.id);
+        if(sid)sub.id=sid;
+        const mapped=sid?subThumbMap[sid]:'';
+        // 비분리 카드(preserveInline)에서는 기존 인라인 보조 썸네일을 과거 이미지 파일보다 우선 보존한다.
+        const inlineSub=(preserveInline&&typeof sub.thumb==='string'&&sub.thumb)?sub.thumb:'';
+        const fallbackKey=(Array.isArray(fallbackSubKeys)&&fallbackSubKeys[si])?fallbackSubKeys[si]:'';
+        const val=inlineSub||mapped||fallbackKey;
+        miss+=put(sub,val);
         return sub;
       });
+      ensureVisualSubIds(item);
       return miss;
     }
 
@@ -1483,130 +2840,615 @@
     // 1차: 카드를 하나씩 처리한다. 로컬 이미지 재사용이 가능하면 바로 채우고, 다운로드가 필요한 카드는 2차로 미룬다.
     // (스트리밍 복원 중 이미지 다운로드 때문에 백업 파일 연결이 오래 멈추지 않게 한다.)
     const pending=[];
-    const clearImageFields=item=>{delete item.imagesStripped; delete item.imageSig; delete item.imageFileId; delete item.imageUploadError; delete item.imageHadVisual;};
+    const clearImageFields=item=>{delete item.imagesStripped; delete item.imageSig; delete item.imageFileId; delete item.imageUploadError; delete item.imageHadVisual; delete item.rgImageFormatVer; delete item.rgImageOwnerProof;};
+    async function verifyThumbKeyInStore(k){
+      if(!k)return false;
+      const verified=await rgImgData({key:k});
+      if(!verified)return false;
+      if(typeof window!=='undefined'&&typeof window.rgThumbKeyExists==='function')return await window.rgThumbKeyExists(k);
+      return true;
+    }
+    async function resolveThumbs(item,main,subT,preserveInline){
+      let finalMainThumb=main;
+      if(!main){
+        const declMainKey=rgDeclaredThumbKey(item);
+        if(declMainKey){
+          if(!await verifyThumbKeyInStore(declMainKey))throw new Error('대표 이미지의 썸네일 저장소 데이터와 원격 이미지가 모두 없어 복원을 중단했어. 로컬 데이터는 아직 변경하지 않았어.');
+          finalMainThumb={k:declMainKey};
+        }else if(item.thumbStripped===true){
+          throw new Error('백업의 분리된 대표 이미지를 원격 파일에서 찾지 못해 복원을 중단했어. 로컬 데이터는 아직 변경하지 않았어.');
+        }
+      }
+      const fallbackSubKeys=[];
+      let hasVerifiedSubFallback=false;
+      const subs=Array.isArray(item.subs)?item.subs:[];
+      for(let si=0;si<subs.length;si++){
+        const s=subs[si];
+        if(!s)continue;
+        const subHasInline=preserveInline&&typeof s.thumb==='string'&&s.thumb.length>0;
+        const sid=rgNormSubId(s.id);
+        const subHasRemote=!!(sid&&subT[sid]);
+        if(subHasInline||subHasRemote)continue;
+        const declSubKey=rgDeclaredThumbKey(s);
+        if(declSubKey){
+          if(!await verifyThumbKeyInStore(declSubKey))throw new Error('보조 이미지의 썸네일 저장소 데이터와 원격 이미지가 모두 없어 복원을 중단했어. 로컬 데이터는 아직 변경하지 않았어.');
+          fallbackSubKeys[si]={k:declSubKey};
+          hasVerifiedSubFallback=true;
+        }else if(s.thumbStripped===true){
+          throw new Error('백업의 분리된 보조 이미지를 원격 파일에서 찾지 못해 복원을 중단했어. 로컬 데이터는 아직 변경하지 않았어.');
+        }
+      }
+      return {finalMainThumb,fallbackSubKeys,hasVerifiedSubFallback};
+    }
+    async function localEntryHasAllThumbData(loc){
+      const src=loc?.imageSource;
+      if(!src||[src,...(Array.isArray(src.subs)?src.subs:[])].some(hasConflict))return false;
+      const checkVal=async v=>{
+        if(typeof v==='string')return isData(v);
+        if(v&&v.k){
+          // 실제 DB 존재뿐 아니라 내용 SHA-256 해시가 key(v.k)와 정확히 일치해야 로컬 재사용 허용
+          return verifyThumbKeyInStore(v.k);
+        }
+        return false;
+      };
+      if(loc.thumb!==''&&!await checkVal(loc.thumb))return false;
+      for(const sv of Object.values(loc.subThumbs||{})){
+        if(!await checkVal(sv))return false;
+      }
+      return true;
+    }
+    const hasCompleteInlineRg=x=>!!(x&&typeof x.thumb==='string'&&x.thumb.length>0&&(!Array.isArray(x.subs)||x.subs.every(s=>!s||(typeof s.thumb==='string'&&s.thumb.length>0))));
+    const RG_EMPTY_SHA256='sha256:d45246537c66f2241817fbb95efdbfdd48ef0ff6067e1e79a6378b490a1ad5d1';
+    const seenCardIds=new Set();
+    const normCardId=typeof rgNormCardId==='function'?rgNormCardId:(id=>typeof id==='string'?(id.trim()?id:''):(typeof id==='number'&&Number.isFinite(id)?String(id):''));
     async function handle(src){
+      if(!src||typeof src!=='object'||Array.isArray(src))throw new Error('백업 카드 형식이 올바르지 않아.');
+      const cid=normCardId(src.id);
+      if(!cid)throw new Error('백업 카드 ID 형식이 올바르지 않아 복원을 중단했어. 로컬 데이터는 아직 변경하지 않았어.');
+      if(seenCardIds.has(cid))throw new Error('백업에 중복된 카드 ID가 있어 복원을 중단했어. 로컬 데이터는 아직 변경하지 않았어.');
+      seenCardIds.add(cid);
+      if(src.subs!==undefined){
+        const subs=src.subs;
+        if(!Array.isArray(subs))throw new Error('백업 카드의 보조 이미지(subs) 형식이 손상돼 복원을 중단했어.');
+        for(let i=0;i<subs.length;i++){
+          const sb=subs[i];
+          if(!Object.prototype.hasOwnProperty.call(subs,i)||!sb||typeof sb!=='object'||Array.isArray(sb))throw new Error('백업 카드의 보조 이미지(subs) 형식이 손상돼 복원을 중단했어.');
+        }
+      }
       idx++;
       const item=Object.assign({},src);
-      if(item.imagesStripped){
-        const hadVisual=!!item.imageHadVisual||!!item.imageFileId||/m:[1-9]|:[1-9]/.test(item.imageSig||''); // 저장 시점에 이미지가 있었는지
-        const local=localMap[item.id];
-        const localTracking=local&&typeof window!=='undefined'&&typeof window.getResultGalleryImageTracking==='function'?window.getResultGalleryImageTracking(local.imageSource):null;
-        if(local && String(item.imageSig||'').startsWith('sha256:') && (localTracking?localTracking.signature:await rgStrongImageSig(local.imageSource))===item.imageSig){
-          // 로컬에 동일 구성 이미지가 있음 → 다운로드 생략, 로컬 것 재사용
-          dressItem(item, local.thumb, local.subThumbs); reused++;
+      if(typeof item.id==='number')item.id=cid;
+      if('imageFileId' in item&&item.imageFileId!==undefined&&item.imageFileId!==null&&item.imageFileId!==''&&(typeof item.imageFileId!=='string'||!item.imageFileId.trim()))throw new Error('백업 카드의 이미지 파일 ID 형식이 올바르지 않아 복원을 중단했어. 로컬 데이터는 아직 변경하지 않았어.');
+      if(typeof item.imageFileId==='string')item.imageFileId=item.imageFileId.trim();
+      assertUniqueItemSubIds(item);
+      for(const img of [item,...(Array.isArray(item.subs)?item.subs:[])]){if(!img||typeof img!=='object')continue;if(img.rgHashConflict)throw new Error('백업 카드에 해시 충돌 표시가 있어 복원을 중단했어. 로컬 데이터는 아직 변경하지 않았어.');
+        if(img.thumbStripped!==undefined&&typeof img.thumbStripped!=='boolean')throw new Error('백업 카드의 분리 표시(thumbStripped) 형식이 올바르지 않아 복원을 중단했어. 로컬 데이터는 아직 변경하지 않았어.');
+        if(hasAny(img.thumb)&&!isData(img.thumb))throw new Error('백업 카드의 인라인 이미지 형식이 올바르지 않아 복원을 중단했어. 로컬 데이터는 아직 변경하지 않았어.');
+        const tk=norm64(img.thumbKey),rh=norm64(img.rgThumbHash);
+        if((hasRawHash(img.thumbKey)&&!tk)||(hasRawHash(img.rgThumbHash)&&!rh))throw new Error('백업 카드의 이미지 검증 해시 형식이 올바르지 않아 복원을 중단했어. 로컬 데이터는 아직 변경하지 않았어.');
+        if(tk&&rh&&tk!==rh)throw new Error('백업 카드의 이미지 검증 해시(thumbKey/rgThumbHash)가 서로 일치하지 않아 복원을 중단했어. 로컬 데이터는 아직 변경하지 않았어.');}
+      const sigStr=typeof item.imageSig==='string'?item.imageSig.trim():'';
+      const sigIsEmpty=sigStr===RG_EMPTY_SHA256||sigStr==='m:0|'||/^m:0(\|[^|]*:0)*$/.test(sigStr);
+      const sigIndicatesVisual=!!sigStr&&!sigIsEmpty;
+      const hasInlineVisual=hasCompleteInlineRg(item);
+      const localKeys=!item.imageFileId&&(rgDeclaredThumbKey(item)||(Array.isArray(item.subs)&&item.subs.some(s=>rgDeclaredThumbKey(s))));
+      const hasStrippedFlag=item.thumbStripped===true||(Array.isArray(item.subs)&&item.subs.some(s=>s&&s.thumbStripped===true));
+      if(localKeys||item.imagesStripped||hasStrippedFlag||(!hasInlineVisual&&(item.imageFileId||item.imageHadVisual===true||item.imageUploadError===true||sigIndicatesVisual))){
+        const explicitlyNoVisual=item.imageHadVisual===false||sigIsEmpty;
+        const hadVisual=!!item.imageHadVisual||!!item.imageFileId||!!item.imageUploadError||sigIndicatesVisual||(item.imagesStripped===true&&!explicitlyNoVisual);
+        const local=item.imageFileId&&localMap[item.id];
+        const inlineUnkeyedCount=!item.imagesStripped?countInlineUnkeyedSubs(item):0;
+        const canReuseLocalSubs=local&&!local.dupVisualSubId&&(local.unkeyedVisualSubCount===0||(!item.imagesStripped&&inlineUnkeyedCount>=local.unkeyedVisualSubCount));
+        if(!item.imageFileId){
+          if(hadVisual&&(!localKeys||item.imageUploadError||sigIndicatesVisual))throw new Error('백업의 이미지 참조가 누락돼 있어 복원을 중단했어. 로컬 데이터는 아직 변경하지 않았어.');
+          const preserveInline=!item.imagesStripped;
+          const subT=Object.create(null);
+          const {finalMainThumb,fallbackSubKeys}=await resolveThumbs(item,preserveInline&&typeof item.thumb==='string'?item.thumb:'',subT,preserveInline);
+          await assertCardExpectedHashes(item,finalMainThumb,subT,preserveInline,fallbackSubKeys);
+          dressItem(item,finalMainThumb,subT,false,preserveInline,fallbackSubKeys);
+          if(!item.thumb&&!item.thumbKey)item.thumb='';
           clearImageFields(item);
-        }else if(item.imageFileId){
-          pending.push({item,title:src&&src.title});
+        }else if(canReuseLocalSubs && String(item.imageSig||'').startsWith('sha256:') && (await rgStrongImageSig(local.imageSource))===item.imageSig && await localEntryHasAllThumbData(local)){
+          // 로컬에 동일 구성 이미지가 실제로 존재함 → 다운로드 생략, 로컬 것 재사용 (비분리 카드의 인라인 이미지 우선 보존)
+          const preserveInline=!item.imagesStripped;
+          const reusedMain=(preserveInline&&typeof item.thumb==='string'&&item.thumb)?item.thumb:local.thumb;
+          verifySubMapApplied(item,local.subThumbs);
+          const {finalMainThumb,fallbackSubKeys}=await resolveThumbs(item,reusedMain,local.subThumbs,preserveInline);
+          await assertCardExpectedHashes(item,finalMainThumb,local.subThumbs,preserveInline,fallbackSubKeys);
+          dressItem(item,finalMainThumb,local.subThumbs,false,preserveInline,fallbackSubKeys); reused++;
+          clearImageFields(item);
         }else{
-          if(hadVisual)throw new Error('백업의 이미지 참조가 누락돼 있어 복원을 중단했어. 로컬 데이터는 아직 변경하지 않았어.');
-          // 저장 당시에도 이미지가 없던 항목(또는 업로드 실패 표시) → 껍데기 상태 유지
-          dressItem(item,'',{});
-          if(item.imageUploadError&&hadVisual)missing++;
-          clearImageFields(item);
+          pending.push({item,title:src&&src.title});
         }
+      }else{
+        // 비분리 구형 카드가 완전한 인라인 이미지를 이미 보유한 경우 과거 imageFileId 잔재만 정리하고 인라인을 그대로 보존한다.
+        await assertCardExpectedHashes(item,item.thumb,null,true,null);
+        if(item.imageFileId)clearImageFields(item);
+        if(Array.isArray(item.subs))item.subs=item.subs.map(sb=>({...sb}));
+        ensureVisualSubIds(item);
       }
       rebuilt.push(item);
       if(idx%64===0||idx===total)setStatus(`불러오는 중 (${idx}/${total||'?'})\n로컬 재사용 ${reused} · 다운로드 대기 ${pending.length}`,'loading');
     }
     let collectionCatalog=slot?.collections||[];
     if(typeof slot?.rgStreamItems==='function'){total=Number(slot.itemCount)||0;const metadata=await slot.rgStreamItems(handle);collectionCatalog=metadata?.collections||collectionCatalog;}
-    else for(const src of items)await handle(src);
+    else{
+      if(!Array.isArray(slot?.items))throw new Error('Result Gallery 백업에 items 목록이 없어 복원을 중단했어.');
+      for(const src of items)await handle(src);
+    }
     // 2차: 미뤄둔 이미지 다운로드. 하나라도 실패하면 로컬 데이터를 바꾸지 않고 중단한다.
     // 내려받은 썸네일은 갤러리 썸네일 저장소에도 기록한다(5단계 모드면 카드에서는 빼고 주소만 남김).
-    const absorb=typeof rgThumbAbsorber==='function'?await rgThumbAbsorber():null;
+    const absorb=typeof rgThumbAbsorber==='function'?await rgThumbAbsorber({expectedStartRev:startRev}):null;
     let di=0;
     for(const p of pending){
       di++;const item=p.item;
       setStatus(`이미지 불러오는 중 (${di}/${pending.length})\n로컬 재사용 ${reused} · 다운로드 ${fetched+1}\n${(p.title||'제목 없음').slice(0,40)}`,'loading');
       try{
         const imgData=await readDriveFile(item.imageFileId);
-        if(String(item.imageSig||'').startsWith('sha256:') && (await rgStrongImageSig(imgData))!==item.imageSig)throw new Error('백업 이미지의 내용 검증에 실패했어.');
-        const subT={};
-        (Array.isArray(imgData.subs)?imgData.subs:[]).forEach(s=>{ if(s&&s.id&&s.thumb) subT[s.id]=s.thumb; });
-        dressItem(item, imgData.thumb||'', subT); fetched++;
+        if(!imgData||typeof imgData!=='object'||Array.isArray(imgData))throw new Error('이미지 파일 형식이 올바르지 않아.');
+        if(imgData.kind!=null&&imgData.kind!=='result-gallery-item-images')throw new Error('Result Gallery 이미지 파일이 아니야.');
+        if(imgData.itemId!=null&&String(imgData.itemId)!==String(item.id))throw new Error('다른 카드의 이미지 파일이 연결돼 있어.');
+        if('thumb' in imgData&&imgData.thumb!==undefined&&imgData.thumb!==''&&!isData(imgData.thumb))throw new Error('대표 이미지 형식이 올바르지 않아.');
+        if('subs' in imgData&&imgData.subs!==undefined&&!Array.isArray(imgData.subs))throw new Error('보조 이미지 형식이 올바르지 않아.');
+        if(Array.isArray(imgData.subs)){
+          for(const s of imgData.subs){
+            if(!s||typeof s!=='object'||Array.isArray(s))throw new Error('보조 이미지 항목 형식이 올바르지 않아.');
+            if('id' in s&&s.id!==undefined&&s.id!==null&&typeof s.id!=='string'&&!(typeof s.id==='number'&&Number.isFinite(s.id)))throw new Error('보조 이미지 ID 형식이 올바르지 않아.');
+            if('thumb' in s&&s.thumb!==undefined&&s.thumb!==''&&!isData(s.thumb))throw new Error('보조 이미지 데이터 형식이 올바르지 않아.');
+          }
+        }
+        if(String(item.imageSig||'').startsWith('sha256:')){
+          if((await rgStrongImageSig(imgData))!==item.imageSig)throw new Error('백업 이미지의 내용 검증에 실패했어.');
+        }else if(String(item.imageSig||'').startsWith('m:')){
+          if(rgItemImageSig(imgData)!==item.imageSig)throw new Error('구형 백업 이미지의 시그니처가 일치하지 않아.');
+        }
+        const subT=Object.create(null);
+        let downloadedUnkeyedVisualSubs=0;
+        for(const s of imgData.subs||[]){
+          if(!s.thumb)continue;
+          const sid=rgNormSubId(s.id);
+          if(!sid){
+            downloadedUnkeyedVisualSubs++;
+            continue;
+          }
+          if(sid in subT)throw new Error('보조 이미지 ID가 중복돼 복원을 중단했어.');
+          subT[sid]=s.thumb;
+        }
+        const inlineUnkeyedCount=!item.imagesStripped?countInlineUnkeyedSubs(item):0;
+        if(downloadedUnkeyedVisualSubs>0&&(item.imagesStripped||inlineUnkeyedCount<downloadedUnkeyedVisualSubs))throw new Error('보조 이미지 ID가 누락돼 복원을 중단했어.');
+        const localForItem=localMap[item.id];
+        const unkeyedEmptySubCount=countUnkeyedEmptySubs(item);
+        if(unkeyedEmptySubCount>0&&localForItem&&localForItem.unkeyedVisualSubCount>0&&(item.imagesStripped||inlineUnkeyedCount<localForItem.unkeyedVisualSubCount)){
+          throw new Error('로컬의 무-ID 보조 이미지가 백업과 연결되지 않아 복원을 중단했어. 로컬 데이터는 아직 변경하지 않았어.');
+        }
+        verifySubMapApplied(item,subT);
+        const preserveInline=!item.imagesStripped;
+        const hasInlineMain=preserveInline&&typeof item.thumb==='string'&&item.thumb.length>0;
+        const hasInlineVisualSub=preserveInline&&(Array.isArray(item.subs)?item.subs:[]).some(s=>s&&typeof s.thumb==='string'&&s.thumb.length>0);
+        const itemSubIds=new Set((Array.isArray(item.subs)?item.subs:[]).map(s=>rgNormSubId(s?.id)).filter(Boolean));
+        const matchedDownloadedSub=Object.keys(subT).some(sid=>itemSubIds.has(String(sid)));
+        const {finalMainThumb,fallbackSubKeys,hasVerifiedSubFallback}=await resolveThumbs(item,hasInlineMain?item.thumb:(imgData.thumb||''),subT,preserveInline);
+        const hasAppliedVisual=!!(finalMainThumb&&finalMainThumb.k)||hasVerifiedSubFallback||!!imgData.thumb||matchedDownloadedSub||hasInlineMain||hasInlineVisualSub;
+        if(!hasAppliedVisual)throw new Error('다운로드한 이미지 파일에 현재 카드와 일치하는 이미지 데이터가 없어 복원을 중단했어.');
+        await assertCardExpectedHashes(item,finalMainThumb,subT,preserveInline,fallbackSubKeys);
+        dressItem(item, finalMainThumb, subT, false, preserveInline, fallbackSubKeys); fetched++;
         if(absorb)await absorb.add(item);
       }catch(e){ throw new Error('이미지 복원을 중단했어. 로컬 데이터는 아직 변경하지 않았어: '+(e.message||e)); }
       clearImageFields(item);
     }
-    if(absorb)await absorb.flush();
-    if(typeof rgPlanCollectionImport==='function'){state.collections=rgPlanCollectionImport(collectionCatalog,rebuilt,false);state.collectionTarget='';state.collectionFilter='';}
-    state.items=rebuilt;
-    if(!state.view) state.view='default';
-    if(!Array.isArray(state.tagFilter)) state.tagFilter=[];
-    if(!Array.isArray(state.loraFilter)) state.loraFilter=[];
-    if(!Array.isArray(state.expandedIds)) state.expandedIds=[];
-    state.selectedId=state.items[0]?.id||null;
-    if(typeof saveResultGalleryToIndexedDBNow==='function') await saveResultGalleryToIndexedDBNow();
-    else if(typeof save==='function') save();
-    rgDriveDiag('drive.restore.end',{cards:rebuilt.length,skipped:reused,uploaded:fetched});
-    if(typeof render==='function') render();
+    const flushThumbs=absorb?.flushLocked;
+    if(state.items!==startItemsRef||digestList(state.items)!==startItemsSig||readRgRevSafe()!==startRev)
+      throw new Error('Drive 복원 도중 로컬 RG 데이터가 변경돼 덮어쓰기를 중단했어. 변경 내용을 확인한 뒤 다시 복원해줘.');
+    if(absorb&&!flushThumbs){
+      await absorb.flush();
+      if(state.items!==startItemsRef||digestList(state.items)!==startItemsSig||readRgRevSafe()!==startRev)
+        throw new Error('로컬 RG 데이터가 변경돼 복원을 중단했어.');
+    }
+    const prevItems=state.items, prevCollections=state.collections, prevColTarget=state.collectionTarget, prevColFilter=state.collectionFilter, prevSelectedId=state.selectedId;
+    const UI_STR_KEYS=['query','status','sort','scoreFilter','imgCountFilter','view'];
+    const UI_ARR_KEYS=['tagFilter','loraFilter','genFilter','naiVerFilter','artistPairsIgnored','artistManual','mergePairsIgnored','expandedIds'];
+    const prevUiSnapshot=[...UI_STR_KEYS,...UI_ARR_KEYS,'favOnly','artistAliases'].map(k=>[k,Object.prototype.hasOwnProperty.call(state,k),state[k]]);
+    try{
+      if(typeof rgPlanCollectionImport==='function'){state.collections=rgPlanCollectionImport(collectionCatalog,rebuilt,false);state.collectionTarget='';state.collectionFilter='';}
+      state.items=rebuilt;
+      if(!state.view) state.view='default';
+      if(!Array.isArray(state.tagFilter)) state.tagFilter=[];
+      if(!Array.isArray(state.loraFilter)) state.loraFilter=[];
+      if(!Array.isArray(state.expandedIds)) state.expandedIds=[];
+      const ui=slot?.uiMeta;
+      if(ui&&typeof ui==='object'){
+        for(const k of UI_STR_KEYS)if(typeof ui[k]==='string')state[k]=ui[k];
+        if('favOnly' in ui)state.favOnly=!!ui.favOnly;
+        for(const k of UI_ARR_KEYS)if(Array.isArray(ui[k]))state[k]=ui[k].slice();
+        if(ui.artistAliases&&typeof ui.artistAliases==='object'&&!Array.isArray(ui.artistAliases))state.artistAliases=Object.assign({},ui.artistAliases);
+      }
+      state.selectedId=state.items[0]?.id||null;
+      if(typeof saveResultGalleryToIndexedDBNow==='function') await saveResultGalleryToIndexedDBNow({force:true, expectedStartRev:startRev,flushThumbs:flushThumbs?()=>{
+        if(state.items!==rebuilt||digestList(startItemsRef)!==startItemsSig)throw new Error('로컬 RG 데이터가 변경돼 복원을 중단했어.');
+        return flushThumbs();
+      }:undefined});
+      else if(typeof save==='function') save();
+      rgDriveDiag('drive.restore.end',{cards:rebuilt.length,skipped:reused,uploaded:fetched});
+    }catch(commitErr){
+      if(commitErr?.rgIdbCommitted){try{render();}catch(_){}throw commitErr;}
+      state.items=prevItems; state.collections=prevCollections; state.collectionTarget=prevColTarget; state.collectionFilter=prevColFilter; state.selectedId=prevSelectedId;
+      for(const [k,had,value] of prevUiSnapshot){
+        if(had)state[k]=value;
+        else delete state[k];
+      }
+      try{if(typeof render==='function')render();}catch(_){}
+      throw commitErr;
+    }
+    try{if(typeof render==='function') render();}catch(renderErr){
+      console.error('RG Drive 복원 후 렌더 오류:',renderErr);
+      setStatus('Drive 복원 저장은 완료했지만 화면 갱신에 실패했어. 새로고침해줘: '+(renderErr.message||renderErr),'err');
+      return;
+    }
     if(reused||fetched) safeToast(`☁️ 복원: 로컬 재사용 ${reused} · 새로 받음 ${fetched}`);
     if(missing>0) safeToast(`⚠ 이미지 파일 ${missing}개를 못 찾아 해당 항목은 ☁ 껍데기로 복원했어. 원본 PNG를 드롭하면 자동으로 채워져.`);
+    }finally{
+      rgDriveRestoring=false;
+      try{window.rgDriveSaveBusy=false;if(typeof window.onResultGalleryDriveSaveEnd==='function')window.onResultGalleryDriveSaveEnd();}catch(_){}
+    }
   }
   // ===== /Result Gallery 전용 =====
 
-  async function applyDriveState(slot){
+  function dedupeLoraCardsForState(list){
+    if(typeof dedupeCards==='function')return dedupeCards(list);
+    const seen=new Set();
+    return list.map((raw,i)=>{
+      const c=typeof normalizeCard==='function'?normalizeCard({...raw}):{...raw};
+      if(!c.id||seen.has(c.id)){
+        c.id='lora_'+Date.now().toString(36)+'_'+Math.random().toString(36).slice(2,8)+'_'+i;
+        while(seen.has(c.id))c.id+='_';
+      }
+      seen.add(c.id);
+      return c;
+    });
+  }
+  function dedupeCdIdeaDriveState(st){
+    if(typeof validateCdIdeaState==='function'){
+      const v=validateCdIdeaState(st);
+      if(!v)throw new Error('CD Idea 백업의 tabs/cards 구조가 올바르지 않아 복원을 중단했어.');
+      return v;
+    }
+    const unique=(id,seen)=>{
+      if(!id||seen.has(id)){
+        id='cd_'+Date.now().toString(36)+'_'+seen.size;
+        while(seen.has(id))id+='_';
+      }
+      seen.add(id);
+      return id;
+    };
+    const seenTabIds=new Set();
+    const tabs=st.tabs.map(t=>{
+      const seenCardIds=new Set();
+      const cards=t.cards.map(c=>({...c,id:unique(c.id,seenCardIds)}));
+      return {...t,id:unique(t.id,seenTabIds),cards};
+    });
+    return {...st,tabs,activeTabId:seenTabIds.has(st.activeTabId)?st.activeTabId:tabs[0].id};
+  }
+  function isValidLoraCard(c){
+  const obj=x=>!!x&&typeof x==='object'&&!Array.isArray(x);
+  const str=x=>typeof x==='string', mixed=x=>str(x)||Number.isFinite(x);
+  const check=(o,keys,test=str)=>keys.split(' ').every(k=>o[k]===undefined||test(o[k]));
+  return obj(c)&&(Array.isArray(c.images)||'id title fileName triggerWord baseModel notes representativeImage'.split(' ').some(k=>str(c[k])))&&
+    check(c,'id title status purpose fileName metaError baseModel captionMethod triggerWord optimizer scheduler networkType testPrompt resultReview recommendedWeight nextExperiment notes coverImageId representativeImage representativeImageName imageMatchedAt imageSig imageFileId imageStamp')&&
+    check(c,'createdAt updatedAt uploadedAt datasetCount resolution repeat epoch totalSteps batchSize learningRate textEncoderLR unetLR rankDim alpha weightDecay fileSize imageIndex',mixed)&&
+    check(c,'fav collapsed metaRead imagesStripped imageHadVisual',x=>typeof x==='boolean')&&
+    (c.imageMeta===undefined||(Array.isArray(c.imageMeta)&&c.imageMeta.every(m=>obj(m)&&check(m,'id name fileName')&&check(m,'addedAt',mixed))))&&
+    (c.imageUploadError===undefined||typeof c.imageUploadError==='boolean')&&
+    (c.imageFileId||c.representativeImage||(Array.isArray(c.images)&&c.images.some(im=>obj(im)&&['dataUrl','src','url','thumb'].some(k=>str(im[k])&&im[k].length>0)))||
+      (!(c.imageMeta&&c.imageMeta.length)&&!(typeof loraSigHasImages==='function'?loraSigHasImages(c.imageSig):str(c.imageSig)&&c.imageSig.trim()!==''&&c.imageSig!=='v2:'&&c.imageSig!=='v1:')&&!c.imageHadVisual&&!c.imageUploadError&&
+       (c.imagesStripped!==true||c.imageMeta?.length===0||c.imageSig==='v2:'||c.imageSig==='v1:')))&&
+    (c.images===undefined||(Array.isArray(c.images)&&c.images.every(im=>obj(im)&&['dataUrl','src','url','thumb'].some(k=>typeof im[k]==='string'&&im[k].length>0)&&check(im,'id name fileName dataUrl src url thumb sig')&&check(im,'addedAt',mixed))))&&
+    (c.rawMetadata==null||obj(c.rawMetadata));
+}
+  function isValidCdCard(c){
+  const obj=x=>!!x&&typeof x==='object'&&!Array.isArray(x),str=x=>typeof x==='string';
+  return obj(c)&&(Array.isArray(c.images)||['id','title','memo','prompt'].some(k=>str(c[k])))&&
+    ['id','title','memo','prompt','stage'].every(k=>c[k]===undefined||str(c[k]))&&
+    (c.tags===undefined||(Array.isArray(c.tags)&&c.tags.every(str)))&&
+    (c.images===undefined||(Array.isArray(c.images)&&c.images.every(im=>str(im)||obj(im))))&&
+    ['promptOpen','fav'].every(k=>c[k]===undefined||typeof c[k]==='boolean')&&
+    ['x','y'].every(k=>c[k]===undefined||Number.isFinite(c[k]));
+}
+  function validateIncomingDriveState(incoming){
+    if(!incoming||typeof incoming!=='object'||Array.isArray(incoming))throw new Error('Drive 슬롯 데이터 형식이 올바르지 않아.');
+    const gname=(typeof GIST_FILE_NAME!=='undefined'&&GIST_FILE_NAME)||'';
+    const plainObj=x=>!!(x&&typeof x==='object'&&!Array.isArray(x));
+    const strs=(x,keys)=>keys.every(k=>x[k]===undefined||typeof x[k]==='string');
+    const list=a=>Array.isArray(a)&&a.every(x=>typeof x==='string');
+    const o=incoming;
+    if(gname==='archive_data.json'){
+      const isFiniteNumOrStr=v=>Number.isFinite(v)||(typeof v==='string'&&v.trim()!==''&&Number.isFinite(Number(v)));
+      if((typeof arIsValidSavedState==='function'&&!arIsValidSavedState(o))||!(
+        Array.isArray(o.items)&&o.items.every(t=>plainObj(t)&&
+          ['id','title','name','raw','preview'].some(k=>typeof t[k]==='string')&&
+          strs(t,['id','title','name','ext','category','summary','location','preview','raw'])&&
+          (t.tags===undefined||list(t.tags))&&
+          ['size','createdAt','updatedAt'].every(k=>t[k]===undefined||isFiniteNumOrStr(t[k]))&&
+          !(t.hasRaw===true&&typeof t.raw!=='string')&&['hasRaw','fav'].every(k=>t[k]===undefined||typeof t[k]==='boolean'))&&
+        strs(o,['activeCategory','query','sort','rawFilter'])&&(o.selectedId===null||strs(o,['selectedId']))&&
+        (o.favOnly===undefined||typeof o.favOnly==='boolean')))throw new Error('Archive 백업 형식 오류');
+    }else if(gname==='log_studio_data.json'){
+      if(typeof LogSuite!=='undefined'&&typeof LogSuite.normalize==='function')LogSuite.normalize(incoming);
+      const e=o.engines;
+      if(!(o.schema==='log-studio/v1'?plainObj(o.doc)&&Array.isArray(o.doc.blocks):
+        o.schema==='log-studio/v2'&&plainObj(e)&&['dialogue','document'].every(k=>plainObj(e[k])&&plainObj(e[k].storage))))
+        throw new Error('Log Studio 백업 형식이 올바르지 않아 복원을 중단했어.');
+    }else if(gname==='cd_idea_data.json'){
+      if(!Array.isArray(o.tabs)||!o.tabs.length||!o.tabs.every(t=>plainObj(t)&&strs(t,['id','name','color'])&&Array.isArray(t.cards)&&t.cards.every(isValidCdCard))){
+        throw new Error('CD Idea 백업의 tabs/cards 구조가 올바르지 않아 복원을 중단했어.');
+      }
+    }else if(gname==='asset_coder_data.json'){
+      if((typeof acIsValidSavedState==='function'&&!acIsValidSavedState(o))||!(
+        Array.isArray(o.presets)&&o.presets.length>0&&o.presets.every(p=>plainObj(p)&&typeof p.id==='string'&&p.id.length>0&&typeof p.name==='string'&&p.name.length>0&&typeof p.raw==='string')&&new Set(o.presets.map(p=>p.id)).size===o.presets.length&&
+        strs(o,['active'])&&['sel','collapsed','pv','rc'].every(k=>o[k]===undefined||plainObj(o[k]))&&
+        (o.webp===undefined||typeof o.webp==='boolean')&&(o.webpQ===undefined||Number.isFinite(o.webpQ))&&
+        (!o.pv||(strs(o.pv,['name','sec'])&&(o.pv.has===undefined||plainObj(o.pv.has))))&&
+        (!o.rc||strs(o.rc,['bucket','account','local']))))throw new Error('Asset Coder 백업 형식 오류');
+    }else if(gname==='emotion_namer_data.json'){
+      if((typeof enIsValidSavedState==='function'&&!enIsValidSavedState(o))||!(
+        strs(o,['char','situation','suffix'])&&(o.categories===undefined?list(o.presets):
+          Array.isArray(o.categories)&&o.categories.length>0&&o.categories.every(c=>plainObj(c)&&list(c.presets)&&strs(c,['name'])&&(c.collapsed===undefined||typeof c.collapsed==='boolean')))))throw new Error('Emotion Namer 백업 형식 오류');
+    }else if(gname==='result_gallery_data.json'){
+      const isData=typeof rgIsDataUrl==='function'?rgIsDataUrl:v=>{if(typeof v!=='string')return false;let i=v.indexOf(','),n=0,p=0;if(i<13||!/^data:image\/[a-z0-9][a-z0-9.+-]*(?:;[a-z0-9.+-]+=[^;,]+)*;base64$/i.test(v.slice(0,i)))return false;while(++i<v.length){const c=v.charCodeAt(i);if(c===32||c===9||c===10||c===13)continue;n++;if(c===61){if(++p>2)return false}else if(p||!(c>=65&&c<=90||c>=97&&c<=122||c>=48&&c<=57||c===43||c===47))return false}return n>=4&&n%4===0};
+    const hasAny=v=>v!=null&&v!=='',hasRawHash=v=>hasAny(v)&&!(typeof v==='string'&&!v.trim()),norm64=v=>typeof v==='string'&&/^[a-f0-9]{64}$/i.test(v)?v.toLowerCase():'';
+      if(!Array.isArray(incoming.items)||!incoming.items.every(it=>it&&typeof it==='object'&&!Array.isArray(it)))throw new Error('Result Gallery 백업의 items 구조가 올바르지 않아 복원을 중단했어.');
+      const seenCardIds=new Set();
+      const normCardId=typeof rgNormCardId==='function'?rgNormCardId:(id=>typeof id==='string'?(id.trim()?id:''):(typeof id==='number'&&Number.isFinite(id)?String(id):''));
+      incoming.items.forEach(it=>{
+        const cid=normCardId(it.id);
+        if(!cid)throw new Error('백업 카드 ID 형식이 올바르지 않아 복원을 중단했어. 로컬 데이터는 아직 변경하지 않았어.');
+        if(seenCardIds.has(cid))throw new Error('백업에 중복된 카드 ID가 있어 복원을 중단했어. 로컬 데이터는 아직 변경하지 않았어.');
+        seenCardIds.add(cid);
+        if(hasAny(it.imageFileId)&&(typeof it.imageFileId!=='string'||!it.imageFileId.trim()))throw new Error('백업 카드의 이미지 파일 ID 형식이 올바르지 않아 복원을 중단했어. 로컬 데이터는 아직 변경하지 않았어.');
+        if(it.subs!==undefined){
+          if(!Array.isArray(it.subs))throw new Error('백업 카드의 보조 이미지(subs) 형식이 손상돼 복원을 중단했어.');
+          for(let i=0;i<it.subs.length;i++){
+            if(!Object.prototype.hasOwnProperty.call(it.subs,i)||!plainObj(it.subs[i]))throw new Error('백업 카드의 보조 이미지(subs) 형식이 손상돼 복원을 중단했어.');
+          }
+        }
+        for(const img of [it,...(it.subs||[])]){if(!img||typeof img!=='object')continue;if(img.rgHashConflict)throw new Error('Result Gallery 백업 카드에 해시 충돌 표시가 있어 복원을 중단했어.');
+        if(img.thumbStripped!==undefined&&typeof img.thumbStripped!=='boolean')throw new Error('Result Gallery 백업 카드의 분리 표시(thumbStripped) 형식이 올바르지 않아 복원을 중단했어.');
+        if(hasAny(img.thumb)&&!isData(img.thumb))throw new Error('Result Gallery 백업의 인라인 이미지 형식이 올바르지 않아 복원을 중단했어.');
+        const tk=norm64(img.thumbKey),rh=norm64(img.rgThumbHash);
+        if((hasRawHash(img.thumbKey)&&!tk)||(hasRawHash(img.rgThumbHash)&&!rh))throw new Error('Result Gallery 백업의 이미지 해시 형식이 올바르지 않아 복원을 중단했어.');
+        if(tk&&rh&&tk!==rh)throw new Error('백업 카드의 이미지 검증 해시(thumbKey/rgThumbHash)가 서로 일치하지 않아 복원을 중단했어. 로컬 데이터는 아직 변경하지 않았어.');}
+        });
+      incoming.items.forEach(it=>{
+        if(typeof it.id==='number')it.id=String(it.id);
+        if(!Array.isArray(it.tags))it.tags=[];else it.tags=it.tags.filter(x=>x!=null).map(String);
+        if(it.subs===undefined)it.subs=[];
+        if(!it.meta||typeof it.meta!=='object'||Array.isArray(it.meta))it.meta={};
+      });
+    }
+  }
+
+  function readCurrentAppRev(){
+      try{
+        if(typeof localStorage==='undefined'||typeof GIST_FILE_NAME==='undefined')return '';
+        if(GIST_FILE_NAME==='lora_lab_data.json')return localStorage.getItem(typeof LORA_REV_KEY==='string'?LORA_REV_KEY:'lora_lab_rev_v1')||'';
+        if(GIST_FILE_NAME==='cd_idea_data.json')return localStorage.getItem('cd_idea_rev_v1')||'';
+        if(GIST_FILE_NAME==='log_studio_data.json')return localStorage.getItem('workshop_log_studio_rev_v1')||'';
+        if(GIST_FILE_NAME==='asset_coder_data.json')return localStorage.getItem('asset_coder_rev_v1')||'';
+        if(GIST_FILE_NAME==='emotion_namer_data.json')return localStorage.getItem('emotion_namer_rev_v1')||'';
+        if(GIST_FILE_NAME==='archive_data.json')return localStorage.getItem('archive_rev_v1')||'';
+        if(GIST_FILE_NAME==='result_gallery_data.json')return localStorage.getItem('result_gallery_rev_v1')||'';
+      }catch(_){}
+      return '';
+    }
+  async function applyDriveState(slot,opts){
+    const startRev=(opts&&Object.prototype.hasOwnProperty.call(opts,'expectedStartRev'))?opts.expectedStartRev:readCurrentAppRev();
+    if(driveRestoreBusy||loraDriveBusy||genericDriveBusy||rgDriveUploading||rgDriveRecovering||rgDriveRestoring){
+      throw new Error('진행 중인 Drive 작업이 끝난 뒤 다시 시도해줘.');
+    }
+    driveRestoreBusy=true;
+    try{
+    if(!slot||typeof slot!=='object'||Array.isArray(slot))throw new Error('Drive 슬롯 형식이 올바르지 않아.');
     const incoming=slot.state || slot;
     try{
       if(typeof GIST_FILE_NAME!=='undefined' && GIST_FILE_NAME==='lora_lab_data.json'){
-        const cards=incoming.cards || slot.cards || [];
-        // v2 분리형 슬롯(imagesStripped)이면 이미지 파일을 fetch해 재조립하고,
-        // 구형 슬롯(dataUrl 통째)이면 기존 방식대로 바로 복원한다.
-        const isSplit=cards.some(c=>c&&c.imagesStripped);
+        const cards=incoming.cards || slot.cards;
+        if(!Array.isArray(cards)||cards.some(c=>!isValidLoraCard(c)||(typeof isValidLoraCardInput==='function'&&!isValidLoraCardInput(c)))) throw new Error('LoRA Lab 백업의 cards 구조가 올바르지 않아 복원을 중단했어.');
+        // v2 분리형 슬롯(imagesStripped이거나 인라인 이미지 없이 imageFileId만 보유)이면 이미지 파일을 fetch해 재조립하고,
+        // 구형 슬롯(dataUrl/src/url/thumb/representativeImage 인라인 보유, imagesStripped 없음)이면 과거 imageFileId 잔재가 있더라도 새 인라인 이미지를 보존한다.
+        const hasInlineLora=c=>{
+          if(!c||typeof c!=='object')return false;
+          if(typeof c.representativeImage==='string'&&c.representativeImage.length>0)return true;
+          if(!Array.isArray(c.images))return false;
+          return c.images.some(im=>!!(im&&typeof im==='object'&&!Array.isArray(im)&&[im.dataUrl,im.src,im.url,im.thumb].some(v=>typeof v==='string'&&v.length>0)));
+        };
+        const isSplit=cards.some(c=>c&&(c.imagesStripped||(!hasInlineLora(c)&&(c.imageFileId||c.imageHadVisual===true||c.imageUploadError===true||
+          (c.imageMeta!==undefined&&(!Array.isArray(c.imageMeta)||c.imageMeta.length>0))||
+          (typeof loraSigHasImages==='function'?loraSigHasImages(c.imageSig):typeof c.imageSig==='string'&&c.imageSig.trim()!==''&&c.imageSig!=='v2:'&&c.imageSig!=='v1:')))));
         if(isSplit){
-          await applyDriveStateLoRA({cards});
+          await applyDriveStateLoRA({cards},{expectedStartRev:startRev});
           return;
         }
-        state.cards = typeof normalizeCard==='function' ? cards.map(normalizeCard) : cards;
-        if(state.selected && typeof state.selected.clear==='function') state.selected.clear();
-        state.selectedId=state.cards[0]?.id||null;
-        if('selectMode' in state) state.selectMode=false;
-        if(typeof saveResultGalleryToIndexedDBNow==='function') await saveResultGalleryToIndexedDBNow();
-        else if(typeof saveCardsToIndexedDBNow==='function') await saveCardsToIndexedDBNow();
-        else if(typeof save==='function') save();
-        if(typeof render==='function') render();
+        const prevCards=state.cards, prevSelectedId=state.selectedId, prevSelectMode=state.selectMode;
+        try{
+          try{if(typeof window!=='undefined')window.loraDriveRestoreBusy=true;}catch(_){}
+          state.cards = dedupeLoraCardsForState(cards);
+          if(state.selected && typeof state.selected.clear==='function') state.selected.clear();
+          state.selectedId=state.cards[0]?.id||null;
+          if('selectMode' in state) state.selectMode=false;
+          if(typeof saveCardsToIndexedDBNow==='function') await saveCardsToIndexedDBNow({force:true, expectedStartRev:startRev});
+          else if(typeof save==='function'){const ok=await save(true);if(ok===false)throw new Error('로컬 저장에 실패했어.');}
+          try{if(typeof window!=='undefined')window.loraDriveRestoreBusy=false;}catch(_){}
+        }catch(err){
+          if(err?.loraIdbCommitted){try{if(typeof render==='function')render();}catch(_){}throw err;}
+          state.cards=prevCards; state.selectedId=prevSelectedId;
+          if('selectMode' in state) state.selectMode=prevSelectMode;
+          try{if(typeof render==='function')render();}catch(_){}
+          throw err;
+        }finally{
+          try{if(typeof window!=='undefined')window.loraDriveRestoreBusy=false;}catch(_){}
+        }
+        try{if(typeof render==='function') render();}catch(renderErr){
+          console.error('LoRA v1 Drive 복원 후 렌더 오류:',renderErr);
+          setStatus('Drive 복원 저장은 완료했지만 화면 갱신에 실패했어. 새로고침해줘: '+(renderErr.message||renderErr),'err');
+        }
         return;
       }
-    }catch(e){throw new Error('Drive 데이터를 적용하지 못했어: '+(e.message||e));}
+    }catch(e){if(e?.loraIdbCommitted)throw e;throw new Error('Drive 데이터를 적용하지 못했어: '+(e.message||e));}
 
     try{
       if(typeof GIST_FILE_NAME!=='undefined' && GIST_FILE_NAME==='result_gallery_data.json'){
-        const rgItems=(incoming&&incoming.items)||slot.items||[];
-        // v2 분리형 슬롯(imagesStripped)이면 이미지 파일을 fetch해 재조립하고,
-        // 구형 슬롯(thumb 통째)이면 아래 기존 경로로 그대로 복원한다.
-        if(Array.isArray(rgItems)&&rgItems.some(x=>x&&x.imagesStripped)){
-          await applyDriveStateRG({items:rgItems,collections:incoming?.collections||slot.collections||[]});
+        if(typeof slot.rgStreamItems==='function'||typeof incoming.rgStreamItems==='function'){
+          await applyDriveStateRG(typeof slot.rgStreamItems==='function'?slot:incoming,{expectedStartRev:startRev});
+          return;
+        }
+        const rgItems=(incoming&&incoming.items)||slot.items;
+        // v2 분리형 슬롯(imagesStripped이거나 완전한 인라인 없이 imageFileId 보유)이면 이미지 파일을 fetch해 재조립하고,
+        // 구형 슬롯(인라인 thumb·subs 통째, imagesStripped 없음)이면 과거 imageFileId 잔재가 있더라도 기존 v1 경로로 인라인·검색설정을 그대로 복원한다.
+        const hasCompleteInlineRg=x=>!!(x&&typeof x.thumb==='string'&&x.thumb.length>0&&(!Array.isArray(x.subs)||x.subs.every(s=>!s||(typeof s.thumb==='string'&&s.thumb.length>0))));
+        const rgSigVisual=sig=>{
+          const s=typeof sig==='string'?sig.trim():'';
+          return !!s&&s!=='sha256:d45246537c66f2241817fbb95efdbfdd48ef0ff6067e1e79a6378b490a1ad5d1'&&s!=='m:0|'&&!/^m:0(\|[^|]*:0)*$/.test(s);
+        };
+        if(Array.isArray(rgItems)&&rgItems.some(x=>x&&(x.imagesStripped||(!hasCompleteInlineRg(x)&&(x.imageFileId||x.imageHadVisual===true||x.imageUploadError===true||rgSigVisual(x.imageSig)))))){
+          await applyDriveStateRG({items:rgItems,collections:incoming?.collections||slot.collections||[],uiMeta:incoming},{expectedStartRev:startRev});
           return;
         }
       }
-    }catch(e){throw new Error('Drive 데이터를 적용하지 못했어: '+(e.message||e));}
+    }catch(e){if(e?.rgIdbCommitted)throw e;throw new Error('Drive 데이터를 적용하지 못했어: '+(e.message||e));}
 
+    const prevState=state;
     try{
-      state=incoming;
+      validateIncomingDriveState(incoming);
+      const gname=typeof GIST_FILE_NAME==='undefined'?'':GIST_FILE_NAME;
+      if(gname==='result_gallery_data.json'&&Array.isArray(incoming?.items)){
+        const v1Hex64=v=>typeof v==='string'&&/^[a-fA-F0-9]{64}$/.test(v)?v.toLowerCase():'';
+        const verifyV1Key=async img=>{
+          const dk=typeof rgDeclaredThumbKey==='function'?rgDeclaredThumbKey(img):v1Hex64(img?.thumbKey);
+          if(!dk)return '';
+          if(!v1Hex64(dk))throw new Error('이미지 저장소 키가 손상돼 복원을 중단했어.');
+          if(!await rgImgData({key:dk}))return '';
+          if(typeof window!=='undefined'&&typeof window.rgThumbKeyExists==='function'&&!await window.rgThumbKeyExists(dk))return '';
+          return {k:dk};
+        };
+        const v1AssertOne=async (img,val)=>{
+          const exp=[...new Set([img?.thumbKey,img?.rgThumbHash].map(v1Hex64).filter(Boolean))];
+          if(!exp.length)return;
+          const h=typeof val==='string'&&val?await rgSha256(val):val?.k;
+          if(exp.length!==1||v1Hex64(h)!==exp[0])throw new Error('이미지 누락 또는 해시 불일치로 복원을 중단했어.');
+        };
+        const isData=typeof rgIsDataUrl==='function'?rgIsDataUrl:v=>{if(typeof v!=='string')return false;let i=v.indexOf(','),n=0,p=0;if(i<13||!/^data:image\/[a-z0-9][a-z0-9.+-]*(?:;[a-z0-9.+-]+=[^;,]+)*;base64$/i.test(v.slice(0,i)))return false;while(++i<v.length){const c=v.charCodeAt(i);if(c===32||c===9||c===10||c===13)continue;n++;if(c===61){if(++p>2)return false}else if(p||!(c>=65&&c<=90||c>=97&&c<=122||c>=48&&c<=57||c===43||c===47))return false}return n>=4&&n%4===0};
+      const inline=img=>{const t=typeof img?.thumb==='string'&&isData(img.thumb)?img.thumb:'';if(img?.thumb!=null&&img.thumb!==''&&!t)throw new Error('Result Gallery 백업의 인라인 이미지 형식이 올바르지 않아 복원을 중단했어.');return t;};
+        for(const it of incoming.items){
+          const main=inline(it)||await verifyV1Key(it),fb=[],subs=Array.isArray(it.subs)?it.subs:[];
+          if(it.thumbStripped===true&&!main)throw new Error('Result Gallery 백업의 분리된 대표 이미지 참조가 없어 복원을 중단했어.');
+          for(let i=0;i<subs.length;i++){
+            const t=inline(subs[i]);
+            fb.push(t?'':await verifyV1Key(subs[i]));
+            const subVal=t||fb[i];
+            if(subs[i]&&subs[i].thumbStripped===true&&!subVal)throw new Error('Result Gallery 백업의 분리된 보조 이미지 참조가 없어 복원을 중단했어.');
+          }
+          if(typeof rgAssertCardExpectedHashes==='function')await rgAssertCardExpectedHashes(it,main,null,true,fb);
+          else{
+            await v1AssertOne(it,main);
+            for(let i=0;i<subs.length;i++)await v1AssertOne(subs[i],inline(subs[i])||fb[i]);
+          }
+        }
+      }
+      if(gname==='cd_idea_data.json')state = dedupeCdIdeaDriveState(incoming);
+      else state=incoming;
       // 앱별 최소 마이그레이션
       if(typeof GIST_FILE_NAME!=='undefined' && GIST_FILE_NAME==='result_gallery_data.json'){
         if(!state.view) state.view='default';
         if(!Array.isArray(state.tagFilter)) state.tagFilter=[];
         if(!Array.isArray(state.loraFilter)) state.loraFilter=[];
+        const normalizeV1SubIds=targetItem=>{
+          if(!Array.isArray(targetItem?.subs))return;
+          const reserved=new Set(targetItem.subs.map(s=>s&&typeof s==='object'?rgNormSubId(s.id):'').filter(Boolean));
+          const used=new Set();
+          targetItem.subs.forEach((s,si)=>{
+            if(!s||typeof s!=='object')return;
+            const sid=rgNormSubId(s.id);
+            if(sid&&!used.has(sid)){s.id=sid;used.add(sid);return;}
+            if(sid||s.thumb||s.thumbKey||s.thumbStripped){
+              let nid='sub_leg_'+si;
+              while(used.has(nid)||reserved.has(nid))nid+='_';
+              s.id=nid;
+              used.add(nid);
+              reserved.add(nid);
+            }else if('id' in s&&s.id!==undefined){
+              delete s.id;
+            }
+          });
+        };
+        const norm64=v=>typeof v==='string'&&/^[a-fA-F0-9]{64}$/.test(v)?v.toLowerCase():'';
+        state.items.forEach(it=>{
+          normalizeV1SubIds(it);
+          for(const img of [it,...(Array.isArray(it.subs)?it.subs:[])]){
+            if(!img||typeof img!=='object')continue;
+            const tk=norm64(img.thumbKey),rh=norm64(img.rgThumbHash);
+            if(tk)img.thumbKey=tk;
+            if(rh)img.rgThumbHash=rh;
+            if((typeof img.thumb==='string'&&img.thumb)||tk)img.thumbStripped=false;
+          }
+        });
         if(!Array.isArray(state.expandedIds)) state.expandedIds=[];
         state.selectedId=state.items?.[0]?.id||null;
       }
       if(typeof GIST_FILE_NAME!=='undefined' && GIST_FILE_NAME==='cd_idea_data.json'){
-        if(!state.activeTabId && state.tabs?.[0]) state.activeTabId=state.tabs[0].id;
+        if(!state.activeTabId || !state.tabs.some(t=>t&&t.id===state.activeTabId)) state.activeTabId=state.tabs[0]?.id||null;
+        if(typeof exitSelectMode==='function') exitSelectMode();
+        if(typeof pullTabPrefs==='function') pullTabPrefs();
       }
       if(typeof GIST_FILE_NAME!=='undefined' && GIST_FILE_NAME==='archive_data.json'){
         state.selectedId=state.items?.[0]?.id||null;
       }
-      if(typeof saveResultGalleryToIndexedDBNow==='function') await saveResultGalleryToIndexedDBNow();
-      else if(typeof saveCardsToIndexedDBNow==='function') await saveCardsToIndexedDBNow();
-      else if(typeof save==='function') save();
+      if(gname==='result_gallery_data.json'&&typeof saveResultGalleryToIndexedDBNow==='function') await saveResultGalleryToIndexedDBNow({force:true, expectedStartRev:startRev});
+      else if(typeof saveResultGalleryToIndexedDBNow==='function') await saveResultGalleryToIndexedDBNow({force:true});
+      else if(typeof saveCardsToIndexedDBNow==='function') await saveCardsToIndexedDBNow({force:true});
+      else if(typeof flushSave==='function'){
+        const ok=await flushSave(gname==='cd_idea_data.json'?{force:true,expectedStartRev:startRev}:{force:true});
+        if(ok===false){
+          if(typeof window!=='undefined'&&window.__cdLastSaveIdbCommitted){
+            const ce=new Error('데이터는 IndexedDB에 저장됐지만 리비전 기록에 실패해 저장을 잠갔어. 새로고침해줘.');
+            ce.cdIdbCommitted=true;throw ce;
+          }
+          throw new Error('로컬 저장에 실패했어.');
+        }
+      }
+      else if(typeof save==='function') {
+        const ok=['log_studio_data.json','asset_coder_data.json','emotion_namer_data.json','archive_data.json'].includes(gname)?await save(true,{expectedStartRev:startRev}):await save(true);
+        if(ok===false){
+          if(gname==='log_studio_data.json'&&typeof window!=='undefined'&&window.__lsLastSaveIdbCommitted){
+            const le=new Error('설정은 IndexedDB에 저장됐지만 리비전 기록에 실패해 저장을 잠갔어. 새로고침해줘.');
+            le.lsIdbCommitted=true;throw le;
+          }
+          throw new Error('로컬 저장에 실패했어.');
+        }
+      }
+    }catch(e){
+      if(e?.rgIdbCommitted||e?.cdIdbCommitted||e?.lsIdbCommitted){
+        try{if(typeof pullTabPrefs==='function')pullTabPrefs();if(typeof renderAll==='function')renderAll();else if(typeof render==='function')render();}catch(_){}
+        throw e;
+      }
+      if(state!==prevState)state=prevState;
+      try{
+        if(typeof pullTabPrefs==='function') pullTabPrefs();
+        if(typeof renderAll==='function') renderAll();
+        else if(typeof render==='function') render();
+      }catch(_){}
+      throw new Error('Drive 데이터를 적용하지 못했어: '+(e.message||e));
+    }
+    try{
       if(typeof renderAll==='function') renderAll();
       else {
         if(typeof applyView==='function') applyView();
         if(typeof render==='function') render();
       }
-    }catch(e){
-      throw new Error('Drive 데이터를 적용하지 못했어: '+e.message);
+    }catch(renderErr){
+      console.error('Drive 복원 후 렌더 오류:',renderErr);
+      setStatus('Drive 복원 저장은 완료했지만 화면 갱신에 실패했어. 새로고침해줘: '+(renderErr.message||renderErr),'err');
+    }
+    }finally{
+      driveRestoreBusy=false;
     }
   }
 
@@ -1689,20 +3531,23 @@
 
     q('#drive-load-btn').onclick=listDriveSlots;
     q('#drive-forget-btn').onclick=()=>{
-      localStorage.removeItem(DRIVE_CLIENT_KEY); accessToken=''; tokenClient=null; setStatus('Drive 설정을 지웠어. 기본 Client ID로 되돌렸어.','ok');
+      try{localStorage.removeItem(DRIVE_CLIENT_KEY);}catch(_){} accessToken=''; tokenClient=null; setStatus('Drive 설정을 지웠어. 기본 Client ID로 되돌렸어.','ok');
       q('#drive-client-id').value=DEFAULT_DRIVE_CLIENT_ID||'';
     };
   }
 
   function openModal(){
     ensureStyles(); ensureModal();
-    q('#drive-client-id').value=localStorage.getItem(DRIVE_CLIENT_KEY)||DEFAULT_DRIVE_CLIENT_ID||'';
+    let savedCid='';try{savedCid=localStorage.getItem(DRIVE_CLIENT_KEY)||'';}catch(_){}
+    q('#drive-client-id').value=savedCid||DEFAULT_DRIVE_CLIENT_ID||'';
     q('#drive-device-name').value=deviceName();
     q('#drive-slot-list').innerHTML='';
     setStatus((accessToken?'Drive 연결됨. ':'')+'현재 Drive 파일: '+appFileName(), accessToken?'ok':'');
     q('#drive-sync-overlay').classList.add('open');
   }
-  function closeModal(){ q('#drive-sync-overlay')?.classList.remove('open'); }
+  function closeModal(){
+    if(driveRestoreBusy||rgDriveRestoring||(typeof window!=='undefined'&&window.loraDriveRestoreBusy)){setStatus('Drive 복원이 진행 중이라 창을 닫을 수 없어. 잠시만 기다려줘.','loading');return;}
+    q('#drive-sync-overlay')?.classList.remove('open'); }
   function setStatus(msg,type){
     const el=q('#drive-sync-status'); if(!el)return;
     el.textContent=msg||''; el.className='drive-sync-status'+(type?' '+type:'');
@@ -1733,65 +3578,108 @@
     });
   }
 
+  let lastAuthClientId='', authSeq=0;
   function initTokenClient(clientId){
-    if(tokenClient && tokenClient._workshopClientId===clientId) return;
-    tokenClient=google.accounts.oauth2.initTokenClient({
-      client_id:clientId,
-      scope:DRIVE_SCOPE,
-      callback:(resp)=>{
-        const pending=pendingAuthResolve;
-        pendingAuthResolve=null;
-        if(resp.error){ pending?.reject(new Error(resp.error)); return; }
-        accessToken=resp.access_token;
-        pending?.resolve(accessToken);
-      }
-    });
-    tokenClient._workshopClientId=clientId;
+    lastAuthClientId=clientId;
   }
 
-  function requestToken(promptMode='consent', timeoutMs=0){
-    return new Promise((resolve,reject)=>{
+  function requestToken(promptMode='consent', timeoutMs=0, clientId=''){
+    const cid=clientId||lastAuthClientId||(tokenClient&&tokenClient._workshopClientId)||'';
+    // 동일 프롬프트 요청이 이미 진행 중이면 덮어쓰지 않고 공유한다.
+    if(inFlightAuthPromise && pendingAuthResolve && pendingAuthResolve.promptMode===promptMode){
+      return inFlightAuthPromise;
+    }
+    // 조용한 재연결 진행 중 수동 인증이 들어오면 이전 요청을 깔끔히 종료해 미해결 Promise를 남기지 않는다.
+    if(pendingAuthResolve){
+      const prev=pendingAuthResolve;
+      pendingAuthResolve=null;
+      prev.reject(new Error('auth_superseded'));
+    }
+    const reqId=++authSeq;
+    const reqState='ws_auth_'+reqId;
+    const p=new Promise((resolve,reject)=>{
       let done=false;
       let timer=null;
-      if(timeoutMs){
-        timer=setTimeout(()=>{
-          if(done) return;
-          done=true;
-          pendingAuthResolve=null;
-          reject(new Error('silent_timeout'));
-        },timeoutMs);
-      }
-      pendingAuthResolve={
+      const entry={
+        id:reqId,
+        reqState,
+        promptMode,
         resolve:(token)=>{
-          if(done) return; done=true; if(timer) clearTimeout(timer); resolve(token);
+          if(done) return; done=true;
+          if(timer) clearTimeout(timer);
+          if(pendingAuthResolve===entry) pendingAuthResolve=null;
+          resolve(token);
         },
         reject:(err)=>{
-          if(done) return; done=true; if(timer) clearTimeout(timer); reject(err);
+          if(done) return; done=true;
+          if(timer) clearTimeout(timer);
+          if(pendingAuthResolve===entry) pendingAuthResolve=null;
+          reject(err);
         }
       };
-      tokenClient.requestAccessToken({prompt:promptMode});
+      if(timeoutMs){
+        timer=setTimeout(()=>{
+          entry.reject(new Error('silent_timeout'));
+        },timeoutMs);
+      }
+      pendingAuthResolve=entry;
+      try{
+        const client=google.accounts.oauth2.initTokenClient({
+          client_id:cid,
+          scope:DRIVE_SCOPE,
+          callback:(resp)=>{
+            if(!pendingAuthResolve||pendingAuthResolve.id!==reqId)return;
+            if(resp&&resp.state&&resp.state!==reqState)return;
+            const pending=pendingAuthResolve;
+            pendingAuthResolve=null;
+            if(resp&&resp.error){ pending.reject(new Error(resp.error)); return; }
+            const tok=resp&&resp.access_token;
+            if(!tok){ pending.reject(new Error('Google 인증 토큰을 받지 못했어.')); return; }
+            accessToken=tok;
+            pending.resolve(accessToken);
+          },
+          error_callback:(err)=>{
+            if(!pendingAuthResolve||pendingAuthResolve.id!==reqId)return;
+            const pending=pendingAuthResolve;
+            pendingAuthResolve=null;
+            const reason=(err&&(err.message||err.type))||'Google 인증 팝업이 닫혔거나 차단됐어.';
+            pending.reject(new Error(reason));
+          }
+        });
+        client._workshopClientId=cid;
+        tokenClient=client;
+        client.requestAccessToken({prompt:promptMode,state:reqState});
+      }catch(err){
+        entry.reject(err);
+      }
+    }).finally(()=>{
+      if(inFlightAuthPromise===p) inFlightAuthPromise=null;
     });
+    inFlightAuthPromise=p;
+    return p;
   }
 
   async function ensureToken(options={}){
-    const clientId=(q('#drive-client-id')?.value||localStorage.getItem(DRIVE_CLIENT_KEY)||DEFAULT_DRIVE_CLIENT_ID||'').trim();
+    let savedCid='';try{savedCid=localStorage.getItem(DRIVE_CLIENT_KEY)||'';}catch(_){}
+    const clientId=(q('#drive-client-id')?.value||savedCid||DEFAULT_DRIVE_CLIENT_ID||'').trim();
     const dev=(q('#drive-device-name')?.value||deviceName()).trim()||'device';
     if(!clientId) throw new Error('Google OAuth Client ID를 먼저 넣어줘.');
-    localStorage.setItem(DRIVE_CLIENT_KEY,clientId);
-    localStorage.setItem(DRIVE_DEVICE_KEY,dev);
+    try{localStorage.setItem(DRIVE_CLIENT_KEY,clientId);}catch(_){}
+    try{localStorage.setItem(DRIVE_DEVICE_KEY,dev);}catch(_){}
     await loadGis();
     if(accessToken) return accessToken;
     initTokenClient(clientId);
-    return await requestToken(options.prompt ?? 'consent', options.timeoutMs || 0);
+    return await requestToken(options.prompt ?? 'consent', options.timeoutMs || 0, clientId);
   }
 
   async function trySilentReconnect(){
-    const clientId=(localStorage.getItem(DRIVE_CLIENT_KEY)||DEFAULT_DRIVE_CLIENT_ID||'').trim();
+    let savedCid='';try{savedCid=localStorage.getItem(DRIVE_CLIENT_KEY)||'';}catch(_){return;}
+    const clientId=(savedCid||DEFAULT_DRIVE_CLIENT_ID||'').trim();
     if(!clientId || accessToken) return;
     try{
       await loadGis();
       initTokenClient(clientId);
-      await requestToken('', 5000);
+      await requestToken('', 5000, clientId);
       const btn=q('#drive-sync-open');
       if(btn){btn.textContent='Drive ✓'; btn.title='Drive 조용한 재연결 완료';}
     }catch(e){
@@ -1808,12 +3696,20 @@
 
   async function driveFetch(url,opt={}){
     const token=await ensureToken();
+    // 인증 대기나 네트워크 재시도 중 잠금이 만료되면 늦은 쓰기를 보내지 않는다.
+    if(activeDriveCommit&&(opt.method==='POST'||opt.method==='PATCH')){
+      activeDriveCommit();
+      if(!opt.signal&&typeof AbortSignal!=='undefined'&&typeof AbortSignal.timeout==='function')
+        opt={...opt,signal:AbortSignal.timeout(DRIVE_COMMIT_TTL/2)};
+    }
     const headers=Object.assign({},opt.headers||{}, {Authorization:'Bearer '+token});
     const res=await fetch(url,Object.assign({},opt,{headers}));
-    if(res.status===401){accessToken=''; throw new Error('인증이 만료됐어. Drive 연결을 다시 눌러줘.');}
+    if(res.status===401){accessToken=''; const e=new Error('인증이 만료됐어. Drive 연결을 다시 눌러줘.'); e.status=401; throw e;}
     if(!res.ok){
       const err=await res.json().catch(()=>({error:{message:res.statusText}}));
-      throw new Error(err.error?.message || String(res.status));
+      const e=new Error(err.error?.message || String(res.status));
+      e.status=res.status;
+      throw e;
     }
     return res;
   }
@@ -1822,6 +3718,7 @@
     const name=appFileName().replace(/'/g,"\\'");
     const params=new URLSearchParams({
       spaces:'appDataFolder',
+      orderBy:'modifiedTime desc',
       fields:'files(id,name,modifiedTime,size)',
       q:`name='${name}' and 'appDataFolder' in parents and trashed=false`
     });
@@ -1830,9 +3727,59 @@
     return data.files?.[0]||null;
   }
 
+  function rgParseDriveJson(text){
+    const val=JSON.parse(text);
+    const st=[];
+    let i=0,n=text.length;
+    while(i<n){
+      const c=text.charCodeAt(i);
+      if(c===32||c===9||c===10||c===13){i++;continue;}
+      if(c===34){
+        const s=i++;
+        let q=text.indexOf('"',i),b=text.indexOf('\\',i);
+        while(b!==-1&&(q===-1||b<q)){i=b+2;q=text.indexOf('"',i);b=text.indexOf('\\',i);}
+        i=q;
+        const top=st[st.length-1];
+        if(top&&top.t===1&&top.k){
+          const key=JSON.parse(text.slice(s,i+1));
+          if(key.indexOf('\uFEFF')!==-1){const e=new Error('백업 파일에 허용되지 않는 BOM 위장 키가 포함되어 있어 복원을 중단했어.');e.rgSlotCorrupt=true;throw e;}
+          if(top.seen.has(key)){const e=new Error('백업 파일에 중복된 키('+key+')가 포함되어 있어 복원을 중단했어.');e.rgSlotCorrupt=true;throw e;}
+          top.seen.add(key);
+        }
+        i++;continue;
+      }
+      if(c===123)st.push({t:1,k:true,seen:new Set()});
+      else if(c===91)st.push({t:0});
+      else if(c===125||c===93)st.pop();
+      else if(c===58){const top=st[st.length-1];if(top&&top.t===1)top.k=false;}
+      else if(c===44){const top=st[st.length-1];if(top&&top.t===1)top.k=true;}
+      i++;
+    }
+    return val;
+  }
   async function readDriveFile(fileId){
     const res=await driveFetch(`${DRIVE_API}/${fileId}?alt=media`);
-    return await res.json();
+    let buf;
+    if(typeof res.arrayBuffer==='function')buf=await res.arrayBuffer();
+    else if(res.body&&typeof res.body.getReader==='function'){
+      const reader=res.body.getReader(),chunks=[];
+      let len=0;
+      try{
+        for(;;){
+          const {done,value}=await reader.read();
+          if(done)break;
+          chunks.push(value);len+=value.byteLength;
+        }
+      }finally{reader.releaseLock?.();}
+      buf=new Uint8Array(len);
+      let offset=0;
+      for(const chunk of chunks){buf.set(chunk,offset);offset+=chunk.byteLength;}
+    }else if(typeof res.text==='function')return rgParseDriveJson(await res.text());
+    else return await res.json();
+    let text;
+    try{text=new TextDecoder('utf-8',{fatal:true}).decode(buf);}
+    catch(e){e.rgSlotCorrupt=true;throw e;}
+    return rgParseDriveJson(text);
   }
 
   // 임의 파일명으로 appDataFolder에서 파일 하나를 찾는다. (분리 저장용)
@@ -1840,6 +3787,7 @@
     const safe=String(name).replace(/'/g,"\\'");
     const params=new URLSearchParams({
       spaces:'appDataFolder',
+      orderBy:'modifiedTime desc',
       fields:'files(id,name,modifiedTime,size)',
       q:`name='${safe}' and 'appDataFolder' in parents and trashed=false`
     });
@@ -1848,25 +3796,53 @@
     return data.files?.[0]||null;
   }
 
+  async function listDriveFilesByName(name){
+    const safe=String(name).replace(/'/g,"\\'");
+    const out=[];
+    let pageToken='';
+    do{
+      const params=new URLSearchParams({
+        spaces:'appDataFolder',orderBy:'modifiedTime desc',
+        fields:'nextPageToken,incompleteSearch,files(id,name,createdTime,modifiedTime,size,version,md5Checksum)',
+        q:`name='${safe}' and 'appDataFolder' in parents and trashed=false`,
+        pageSize:'100'
+      });
+      if(pageToken)params.set('pageToken',pageToken);
+      const res=await driveFetch(DRIVE_API+'?'+params.toString());
+      const data=await res.json();
+      if(data.incompleteSearch)throw new Error('Drive 파일 목록이 불완전해 작업을 중단했어.');
+      if(Array.isArray(data.files))out.push(...data.files.filter(f=>f&&f.id));
+      pageToken=data.nextPageToken||'';
+    }while(pageToken);
+    return out;
+  }
+
   // 접두사로 시작하는 파일들을 한 번에(페이지네이션 포함) 조회해 {파일명: id} 맵으로 돌려준다.
   // 카드마다 개별 검색하던 걸 1회 조회로 줄이고, 중단 후 재저장 시 중복 생성을 막는다.
   async function listDriveFilesByPrefix(prefix){
+    const stamps=new Map();
     const map={};
     const safe=String(prefix).replace(/'/g,"\\'");
     let pageToken='';
     do{
       const params=new URLSearchParams({
         spaces:'appDataFolder',
-        fields:'nextPageToken,files(id,name)',
+        fields:'nextPageToken,files(id,name,version,md5Checksum,size)',
         q:`name contains '${safe}' and 'appDataFolder' in parents and trashed=false`,
         pageSize:'1000'
       });
       if(pageToken) params.set('pageToken',pageToken);
       const res=await driveFetch(DRIVE_API+'?'+params.toString());
       const data=await res.json();
-      (data.files||[]).forEach(f=>{ if(f&&f.name&&f.name.indexOf(prefix)===0&&!(f.name in map)) map[f.name]=f.id; });
+      (data.files||[]).forEach(f=>{
+        if(!f||!f.name||f.name.indexOf(prefix)!==0)return;
+        if(!(f.name in map))map[f.name]=f.id;
+        const st=typeof rgDriveFileStamp==='function'?rgDriveFileStamp(f):'';
+        if(st)stamps.set(f.id,st);
+      });
       pageToken=data.nextPageToken||'';
     }while(pageToken);
+    Object.defineProperty(map,'__stamps',{value:stamps,enumerable:false});
     return map;
   }
 
@@ -1891,81 +3867,162 @@
   function slotMeta(slot,i){
     const st=slot.state||slot;
     let count='';
-    if(Array.isArray(st.tabs)) count=`탭 ${st.tabs.length}개 / 카드 ${st.tabs.reduce((s,t)=>s+(t.cards?.length||0),0)}개`;
+    if(Array.isArray(st.tabs)) count=`탭 ${st.tabs.length}개 / 카드 ${st.tabs.reduce((s,t)=>s+(Array.isArray(t?.cards)?t.cards.length:0),0)}개`;
     else if(Array.isArray(st.items)) count=`항목 ${st.items.length}개`;
     else if(Array.isArray(st.cards)) count=`카드 ${st.cards.length}개`;
-    const t=slot.savedAt?new Date(slot.savedAt).toLocaleString('ko-KR',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'}):'시간 불명';
-    return `${t} · ${slot.device||'기기 불명'}${count?' · '+count:''}`;
+    const t=typeof slot.savedAt==='string'||typeof slot.savedAt==='number'?new Date(slot.savedAt).toLocaleString('ko-KR',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit'}):'시간 불명';
+    return `${t} · ${typeof slot.device==='string'&&slot.device||'기기 불명'}${count?' · '+count:''}`;
   }
 
   async function uploadDriveSlot(){
     if(isLoRALabApp()) return await uploadDriveSlotLoRA();
     if(isResultGalleryApp()) return await uploadDriveSlotRG();
+    if(typeof window!=='undefined'&&window.__memoStorageLocked){setStatus('저장소 불러오기가 완료되지 않았거나 실패해서 Drive 저장을 막았어. 새로고침 후 다시 시도해줘.','err');return;}
+    if(genericDriveBusy||driveRestoreBusy){setStatus('현재 Drive 작업이 끝날 때까지 기다려줘.','loading');return;}
+    genericDriveBusy=true;
+    let commit;
     try{
       setStatus('Drive 저장 중...','loading');
       if(typeof saveResultGalleryToIndexedDBNow==='function') await saveResultGalleryToIndexedDBNow();
       else if(typeof saveCardsToIndexedDBNow==='function') await saveCardsToIndexedDBNow();
-      else if(typeof save==='function') save();
+      else if(typeof flushSave==='function') { const ok=await flushSave(); if(ok===false) throw new Error('로컬 저장에 실패했어.'); }
+      else if(typeof save==='function') { const ok=await save(); if(ok===false) throw new Error('로컬 저장에 실패했어.'); }
 
       const file=await findDriveFile();
       const maxSlots=getDriveSlotMax();
+      let targetFile=file;
+      const origStamp=await driveMainStamp(targetFile);
       const currentSlot={savedAt:nowIso(),device:deviceName(),app:appLabel(),state:getStateForDrive()};
-      let slots=[];
+      let slots=[],spare=null;
 
       if(maxSlots>1 && file){
-        try{ const old=await readDriveFile(file.id); slots=old.slots||[]; }catch(e){ slots=[]; }
+        try{
+          const old=await readDriveFile(file.id);
+          if(!old||typeof old!=='object'||!Array.isArray(old.slots)){
+            const ok=await driveConfirm('기존 Drive 백업 형식을 읽을 수 없어.\n지금 내용으로 덮어쓸까? 이전 슬롯은 사라져.');
+            if(!ok){setStatus('저장을 취소했어. 기존 Drive 백업은 그대로야.','err');return;}
+            slots=[];
+          }else{
+            slots=old.slots;
+            spare=driveRotationSpare(old,appFileName());
+          }
+        }catch(e){
+          if(rgIsTransientOrAuthError(e)){
+            throw new Error('기존 Drive 백업을 읽지 못해 저장을 중단했어. 기존 백업은 그대로야: '+(e.message||e));
+          }
+          const ok=await driveConfirm('기존 Drive 백업이 손상되어 읽을 수 없어.\n지금 내용으로 덮어쓸까? 이전 슬롯은 사라져.');
+          if(!ok){setStatus('저장을 취소했어. 기존 Drive 백업은 그대로야.','err');return;}
+          slots=[];
+        }
       }
       // 새 슬롯을 맨 앞에 추가하고, 앱별 최대 슬롯 수만큼만 보존한다.
-      // LoRA Lab은 최대 3슬롯이라 1,2,3,4 저장 시 4,3,2만 남는다.
+      commit=await acquireDriveCommit();
+      let stamp;
+      ({file:targetFile,slots,stamp,spare}=await driveMergeBeforeWrite(findDriveFile,targetFile,origStamp,slots,maxSlots,spare));
+      const plan=await driveRotationTarget(appFileName(),targetFile,stamp,slots,maxSlots,spare);
       slots.unshift(currentSlot);
       slots=slots.slice(0,maxSlots);
 
-      const payload={version:1,kind:'workshop-drive-slots',appFile:GIST_FILE_NAME||appFileName(),updatedAt:nowIso(),slots};
+      const appFile=(typeof GIST_FILE_NAME!=='undefined'&&GIST_FILE_NAME)?GIST_FILE_NAME:appFileName();
+      const payload={version:1,kind:'workshop-drive-slots',appFile,updatedAt:nowIso(),slots};
+      if(plan.spare)payload.rotationSpare=plan.spare;
       const approx=byteSizeOfJson(payload);
       setStatus(`Drive 업로드 준비 중...\n예상 저장 크기: ${formatBytes(approx)}\n슬롯: ${slots.length}개${isLoRALabApp()?' · LoRA Lab은 용량 보호를 위해 최신 2슬롯만 보존':''}`,'loading');
 
-      const written=await writeDriveFile(file?.id,payload);
-      setStatus(`Drive 저장 완료!\n파일: ${written.name}\n슬롯: ${slots.length}개\n저장 크기: ${formatBytes(approx)}`, 'ok');
+      const {written,note}=await publishDriveSlots(commit,appFileName(),targetFile,plan,payload);
+      setStatus(`Drive 저장 완료!\n파일: ${written.name}\n슬롯: ${slots.length}개\n저장 크기: ${formatBytes(approx)}${note}`, 'ok');
       safeToast('☁️ Drive 저장 완료');
-    }catch(e){setStatus('Drive 저장 실패: '+e.message,'err')}
+    }catch(e){setStatus('Drive 저장 실패: '+(e.message||e),'err')}
+    finally{if(commit)await commit.release();genericDriveBusy=false;}
   }
 
+  function appendDriveSlots(slots,labelPrefix,listStartRev){
+    const list=q('#drive-slot-list');
+    slots.forEach((slot,i)=>{
+      const title=labelPrefix
+        ?(i===0?'📦 '+labelPrefix+(labelPrefix.startsWith('구형')?' 최신':''):'📦 '+labelPrefix+' · 슬롯 '+(i+1))
+        :(i===0?'🟢 최신':'📁 슬롯 '+(i+1));
+      const b=rgActionButton(title, slotMeta(slot,i), async()=>{
+        if(!await driveConfirm('현재 로컬 데이터를 '+(labelPrefix||'이 Drive 슬롯')+'으로 덮어쓸까?'))return;
+        await applyDriveState(slot,{expectedStartRev:listStartRev});
+        setStatus('Drive 불러오기 완료.', 'ok');
+        safeToast('☁️ Drive 불러오기 완료');
+        closeModal();
+      });
+      list.appendChild(b);
+    });
+  }
+  async function renderSingleFileSlots(file,labelPrefix='',initialRev){
+    const rev=typeof initialRev==='string'?initialRev:readCurrentAppRev();
+    setStatus('Drive에서 슬롯 읽는 중...','loading');
+    const data=await readDriveFile(file.id);
+    const slots=Array.isArray(data?.slots)?data.slots.filter(s=>s&&typeof s==='object'&&!Array.isArray(s)):[];
+    if(!slots.length)throw new Error('저장된 슬롯이 비어 있어.');
+    q('#drive-slot-list').innerHTML='';
+    appendDriveSlots(slots,labelPrefix,rev);
+    setStatus('불러올 슬롯을 골라. 현재 로컬 데이터는 덮어써져.', '');
+  }
+
+  // 각 파일을 독립적으로 읽는다. 손상된 v2나 일부 파일의 읽기 오류는 다른 복원 경로를 막지 않는다.
+  async function listStandardDriveSlots(rev){
+    const lora=isLoRALabApp(),list=q('#drive-slot-list'),warnings=[];
+    const primary=lora?loraMainFileName():appFileName();
+    const listFiles=async(name,label)=>{
+      try{return await listDriveFilesByName(name);}
+      catch(e){warnings.push(label+' 목록 확인 실패: '+(e.message||e));return [];}
+    };
+    const files=await listFiles(primary,lora?'LoRA v2':'Drive');
+    const legacy=lora?await listFiles(appFileName(),'구형 v1'):[];
+    if(!files.length&&!warnings.length&&legacy.length===1)return await renderSingleFileSlots(legacy[0],'구형 v1',rev);
+    const seen=[],groups=[];
+    let extra=0,covered=[],spare=null;
+    for(const file of files){
+      try{
+        const data=await readDriveFile(file.id);
+        if(!Array.isArray(data?.slots)||!data.slots.length)throw new Error('슬롯 목록이 없거나 비어 있어.');
+        const slots=data.slots.filter(s=>s&&typeof s==='object'&&!Array.isArray(s)&&(!lora||Array.isArray(s.state?.cards||s.cards)));
+        if(!slots.length)throw new Error('읽을 수 있는 슬롯이 없어.');
+        if(slots.length!==data.slots.length)warnings.push('일부 슬롯의 형식이 올바르지 않아 제외했어.');
+        if(file===files[0])spare=driveRotationSpare(data,primary);
+        const redundant=driveCopyCovered(covered,slots,getDriveSlotMax())||
+          (file!==files[0]&&matchesRotationSpare(spare,file.id,rgDriveFileStamp(file)));
+        covered=slots;
+        if(redundant)continue;
+        const unique=slots.filter(s=>!seen.some(other=>other.savedAt===s.savedAt&&rgJsonEqual(s,other)));
+        if(!unique.length)continue;
+        const label=seen.length?'다른 저장본 '+(++extra):'';
+        groups.push({slots:unique,label});
+        seen.push(...unique);
+      }catch(e){
+        const reason=e instanceof SyntaxError||e.rgSlotCorrupt?'파일 형식이 손상됐어.':(e.message||e);
+        warnings.push((lora?'LoRA v2':'Drive')+' 파일 읽기 실패: '+reason);
+      }
+    }
+    list.innerHTML='';
+    for(const {slots,label} of groups)appendDriveSlots(slots,label,rev);
+    for(const [i,file] of legacy.entries()){
+      const label='구형 v1'+(legacy.length>1?' '+(i+1):'');
+      list.appendChild(rgActionButton('📦 구형 백업(v1 단일 파일) 보기'+(legacy.length>1?' '+(i+1):''),
+        formatBytes(Number(file.size)||0)+' · 분리 저장 이전 백업',()=>renderSingleFileSlots(file,label,rev)));
+    }
+    const available=seen.length||legacy.length;
+    let message=available?'불러올 슬롯을 골라. 현재 로컬 데이터는 덮어써져.':
+      warnings.length?'불러올 슬롯을 확인하지 못했어.':'아직 Drive에 저장된 파일이 없어. 먼저 Drive에 저장을 눌러봐.';
+    if(extra)message+='\n동시에 저장됐을 수 있는 다른 저장본도 표시했어. 기기와 시각을 확인해줘.';
+    if(warnings.length)message+='\n⚠ '+warnings.join('\n')+(legacy.length?'\n구형 백업(v1) 보기를 눌러 확인할 수 있어.':'');
+    setStatus(message,available?'':'err');
+  }
   async function listDriveSlots(){
+    const listStartRev=readCurrentAppRev();
     try{
       setStatus('Drive에서 슬롯 읽는 중...','loading');
       q('#drive-slot-list').innerHTML='';
-      let file=null;
-      if(isLoRALabApp()){
-        // v2 분리형 메인 파일을 먼저 찾고, 없으면 구형 단일 파일로 폴백한다.
-        file=await findDriveFileByName(loraMainFileName());
-        if(!file) file=await findDriveFile();
-      }else if(isResultGalleryApp()){
-        // v2 분리형 메인 파일을 먼저 찾고, 없으면 구형 단일 파일로 폴백한다.
-        file=await findDriveFileByName(rgMainFileName());
-        // v3 색인/슬롯 + 구형 v2를 스트리밍 방식으로 보여준다. 둘 다 없을 때만 아래 구형 단일 파일 경로로 간다.
-        if(await rgListSlotsRG())return;
-        if(!file) file=await findDriveFile();
-      }else{
-        file=await findDriveFile();
-      }
+      if(!isResultGalleryApp())return await listStandardDriveSlots(listStartRev);
+      if(await rgListSlotsRG(listStartRev))return;
+      const file=await findDriveFile();
       if(!file){setStatus('아직 Drive에 저장된 파일이 없어. 먼저 Drive에 저장을 눌러봐.','err');return;}
-      const data=await readDriveFile(file.id);
-      const slots=data.slots||[];
-      if(!slots.length){setStatus('저장된 슬롯이 비어 있어.','err');return;}
-      setStatus('불러올 슬롯을 골라. 현재 로컬 데이터는 덮어써져.', '');
-      const list=q('#drive-slot-list');
-      slots.forEach((slot,i)=>{
-        const b=document.createElement('button');
-        b.type='button'; b.className='drive-slot';
-        b.innerHTML=`<div><b>${i===0?'🟢 최신':'📁 슬롯 '+(i+1)}</b><span>${slotMeta(slot,i)}</span></div><i>›</i>`;
-        b.onclick=async()=>{
-          if(!await driveConfirm('현재 로컬 데이터를 이 Drive 슬롯으로 덮어쓸까?'))return;
-          try{await applyDriveState(slot); setStatus('Drive 불러오기 완료.', 'ok'); safeToast('☁️ Drive 불러오기 완료'); closeModal();}
-          catch(e){setStatus(e.message,'err')}
-        };
-        list.appendChild(b);
-      });
-    }catch(e){setStatus('Drive 불러오기 실패: '+e.message,'err')}
+      await renderSingleFileSlots(file,'',listStartRev);
+    }catch(e){setStatus('Drive 불러오기 실패: '+(e.message||e),'err')}
   }
 
   function bootDriveSync(){

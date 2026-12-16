@@ -190,8 +190,15 @@ fileEl.addEventListener('change',e=>{addFiles(e.target.files);fileEl.value='';})
 ['dragleave','drop'].forEach(ev=>dropEl.addEventListener(ev,e=>{e.preventDefault();dropEl.classList.remove('over');}));
 dropEl.addEventListener('drop',e=>{if(e.dataTransfer.files)addFiles(e.dataTransfer.files);});
 
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function cleanSeg(s,allowSlash){
+  let v=String(s??'').trim().replace(/[\\:*?"<>|\x00-\x1f]/g,'_');
+  if(!allowSlash)v=v.replace(/\//g,'_');
+  return v.split('/').map(seg=>seg.trim().replace(/^\.+$/,'_')).filter(Boolean).join('/');
+}
+function isImgFile(f){return !!(f&&((f.type&&f.type.startsWith('image/'))||/\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(f.name||'')));}
 function addFiles(list){
-  [...list].filter(f=>f.type.startsWith('image/')).forEach(f=>{
+  [...list].filter(isImgFile).forEach(f=>{
     items.push({id:++uid,file:f,url:URL.createObjectURL(f),char:'',sit:''});
   });
   render();
@@ -200,27 +207,76 @@ function baseName(name){const i=name.lastIndexOf('.');return i<0?name:name.slice
 function ext(name){const i=name.lastIndexOf('.');return i<0?'':name.slice(i+1).toLowerCase();}
 
 function keyOf(it){
-  const pre=$('#prefix').value.trim().replace(/^\/+|\/+$/g,'');
+  const pre=cleanSeg($('#prefix').value.trim().replace(/^\/+|\/+$/g,''),true);
   const useWebp=$('#webp').checked;
-  const e=useWebp?'webp':(ext(it.file.name)||'png');
-  const c=it.char.trim(), s=it.sit.trim();
+  const e=useWebp?'webp':(ext(it.file.name).replace(/[^a-z0-9]/g,'')||'png');
+  const c=cleanSeg(it.char,false), s=cleanSeg(it.sit,false);
   return {pre,c,s,e,ready:!!(c&&s)};
 }
 
 function resolveKeys(){
-  const seen={};const out={};
+  const explicit=Object.create(null);
+  const used=Object.create(null);
+  const nextNum=Object.create(null);
+  const out={};
   const autoDup=$('#autoDup').checked;
-  items.forEach(it=>{
-    const k=keyOf(it);
+  const keyed=items.map(it=>({it,k:keyOf(it)}));
+  keyed.forEach(({k})=>{
+    if(!k.ready)return;
+    const stem=((k.pre?k.pre+'/':'')+k.c+'/'+k.s).toLowerCase();
+    explicit[stem]=(explicit[stem]||0)+1;
+  });
+  keyed.forEach(({it,k})=>{
     if(!k.ready){out[it.id]={ready:false,k};return;}
-    const stem=(k.pre?k.pre+'/':'')+k.c+'/'+k.s;
-    seen[stem]=(seen[stem]||0)+1;
-    const n=seen[stem];
-    let sitFinal=k.s,dup=false;
-    if(n>1){ if(autoDup) sitFinal=k.s+'('+n+')'; else dup=true; }
-    out[it.id]={ready:true,k,sitFinal,dup,full:(k.pre?k.pre+'/':'')+k.c+'/'+sitFinal};
+    const basePrefix=(k.pre?k.pre+'/':'')+k.c+'/';
+    const stem=basePrefix+k.s;
+    const stemLow=stem.toLowerCase();
+    let sitFinal=k.s,full=stem,dup=false;
+    if(used[stemLow]){
+      if(autoDup){
+        let n=Math.max(2,nextNum[stemLow]||2);
+        let candSit,candFull,candLow;
+        do{
+          candSit=k.s+'('+n+')';
+          candFull=basePrefix+candSit;
+          candLow=candFull.toLowerCase();
+          n++;
+        }while(used[candLow]||explicit[candLow]);
+        nextNum[stemLow]=n;
+        sitFinal=candSit;
+        full=candFull;
+      }else{
+        dup=true;
+      }
+    }
+    used[full.toLowerCase()]=true;
+    out[it.id]={ready:true,k,sitFinal,dup,full};
   });
   return out;
+}
+
+function previewHtml(it,r){
+  const k=r.k;
+  return r.ready
+    ? `${k.pre?`<span class="pre">${esc(k.pre)}/</span>`:''}<span class="slot">${esc(k.c)}/${esc(r.sitFinal)}</span><span class="ext">.${esc(k.e)}</span>${r.dup?'  ⚠ 중복':''}`
+    : `<span class="pre">${esc(baseName(it.file.name))} · 캐릭터/상황 입력 필요</span>`;
+}
+
+function updatePreviews(){
+  const res=resolveKeys();
+  let dupCount=0;
+  items.forEach(it=>{
+    const r=res[it.id];
+    if(r&&r.dup)dupCount++;
+    const card=gridEl.querySelector(`.card[data-id="${it.id}"]`);
+    if(!card)return;
+    const pv=card.querySelector('.keyprev');
+    if(pv){
+      pv.className='keyprev'+(r.dup?' dup':'');
+      pv.innerHTML=previewHtml(it,r);
+    }
+  });
+  updateStat(res,dupCount);
 }
 
 function render(){
@@ -228,25 +284,23 @@ function render(){
   const res=resolveKeys();
   let dupCount=0;
   items.forEach(it=>{
-    const r=res[it.id];const k=r.k;
+    const r=res[it.id];
     if(r.dup)dupCount++;
     const card=document.createElement('div');
     card.className='card';
+    card.dataset.id=String(it.id);
     card.innerHTML=`
-      <div class="thumb" style="background-image:url('${it.url}')">
+      <div class="thumb">
         <button class="x" data-id="${it.id}">✕</button>
       </div>
       <div class="meta">
         <div class="row2">
-          <input type="text" placeholder="캐릭터" value="${it.char}" data-id="${it.id}" data-f="char">
-          <input type="text" placeholder="상황" value="${it.sit}" data-id="${it.id}" data-f="sit">
+          <input type="text" placeholder="캐릭터" value="${esc(it.char)}" data-id="${it.id}" data-f="char">
+          <input type="text" placeholder="상황" value="${esc(it.sit)}" data-id="${it.id}" data-f="sit">
         </div>
-        <div class="keyprev ${r.dup?'dup':''}">${
-          r.ready
-          ? `${k.pre?`<span class="pre">${k.pre}/</span>`:''}<span class="slot">${k.c}/${r.sitFinal}</span><span class="ext">.${k.e}</span>${r.dup?'  ⚠ 중복':''}`
-          : `<span class="pre">${baseName(it.file.name)} · 캐릭터/상황 입력 필요</span>`
-        }</div>
+        <div class="keyprev ${r.dup?'dup':''}">${previewHtml(it,r)}</div>
       </div>`;
+    card.querySelector('.thumb').style.backgroundImage=`url("${String(it.url).replace(/"/g,'\\"')}")`;
     gridEl.appendChild(card);
   });
 
@@ -255,9 +309,7 @@ function render(){
       const it=items.find(x=>x.id==e.target.dataset.id);
       if(!it)return;
       it[e.target.dataset.f==='char'?'char':'sit']=e.target.value;
-      render();
-      const sel=gridEl.querySelector(`input[data-id="${e.target.dataset.id}"][data-f="${e.target.dataset.f}"]`);
-      if(sel){sel.focus();sel.setSelectionRange(sel.value.length,sel.value.length);}
+      updatePreviews();
     });
   });
   gridEl.querySelectorAll('.x').forEach(b=>b.addEventListener('click',e=>{
@@ -279,9 +331,9 @@ function updateStat(res,dupCount){
   $('#download').disabled=!(ready>0);
 }
 
-$('#prefix').addEventListener('input',render);
-$('#webp').addEventListener('change',render);
-$('#autoDup').addEventListener('change',render);
+$('#prefix').addEventListener('input',updatePreviews);
+$('#webp').addEventListener('change',updatePreviews);
+$('#autoDup').addEventListener('change',updatePreviews);
 $('#clearAll').addEventListener('click',()=>{items.forEach(it=>URL.revokeObjectURL(it.url));items=[];render();});
 $('#applyChar').addEventListener('click',()=>{
   const v=$('#bulkChar').value.trim();
@@ -313,14 +365,22 @@ $('#autoNum').addEventListener('click',()=>{
 function toWebp(file){
   return new Promise((res,rej)=>{
     const img=new Image();
+    const u=URL.createObjectURL(file);
+    const cleanup=()=>{try{URL.revokeObjectURL(u);}catch{}};
     img.onload=()=>{
-      const cv=document.createElement('canvas');
-      cv.width=img.naturalWidth;cv.height=img.naturalHeight;
-      cv.getContext('2d').drawImage(img,0,0);
-      cv.toBlob(b=>b?res(b):rej(new Error('webp 변환 실패')),'image/webp',0.92);
+      cleanup();
+      try{
+        if(!img.naturalWidth||!img.naturalHeight)throw new Error('이미지 크기가 올바르지 않습니다');
+        const cv=document.createElement('canvas');
+        cv.width=img.naturalWidth;cv.height=img.naturalHeight;
+        const ctx=cv.getContext('2d');
+        if(!ctx)throw new Error('Canvas 초기화 실패');
+        ctx.drawImage(img,0,0);
+        cv.toBlob(b=>b&&b.type==='image/webp'?res(b):rej(new Error('webp 변환 실패')),'image/webp',0.92);
+      }catch(err){rej(err);}
     };
-    img.onerror=()=>rej(new Error('이미지 로드 실패'));
-    img.src=URL.createObjectURL(file);
+    img.onerror=()=>{cleanup();rej(new Error('이미지 로드 실패'));};
+    img.src=u;
   });
 }
 
@@ -329,10 +389,16 @@ $('#download').addEventListener('click',async()=>{
   const res=resolveKeys();
   const ready=items.filter(it=>res[it.id]&&res[it.id].ready);
   if(!ready.length)return;
+  const dupCount=ready.filter(it=>res[it.id].dup).length;
+  if(dupCount>0){
+    const ok=await askConfirm(`중복된 파일명이 ${dupCount}개 있어 ZIP 안에서 덮어써질 수 있습니다. 그래도 만들까요?`,{title:'중복 파일명 경고',ok:'계속'});
+    if(!ok)return;
+  }
   btn.disabled=true;const orig=btn.textContent;
   const useWebp=$('#webp').checked;
-  const zip=new JSZip();
   try{
+    if(typeof JSZip==='undefined')throw new Error('JSZip 라이브러리를 불러오지 못했습니다 (오프라인 상태인지 확인하세요)');
+    const zip=new JSZip();
     for(let i=0;i<ready.length;i++){
       const it=ready[i];const r=res[it.id];
       btn.textContent=`처리 중 ${i+1}/${ready.length}`;
@@ -342,14 +408,15 @@ $('#download').addEventListener('click',async()=>{
     }
     btn.textContent='압축 중...';
     const out=await zip.generateAsync({type:'blob'},m=>{btn.textContent=`압축 중 ${Math.round(m.percent)}%`;});
+    const dlUrl=URL.createObjectURL(out);
     const a=document.createElement('a');
-    a.href=URL.createObjectURL(out);
+    a.href=dlUrl;
     a.download='assets.zip';a.click();
-    setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+    setTimeout(()=>{try{URL.revokeObjectURL(dlUrl);}catch{}},30000);
   }catch(err){
     await askAlert('오류: '+err.message,{title:'ZIP 만들기 실패',danger:true});
   }finally{
-    btn.textContent=orig;render();
+    btn.textContent=orig;updatePreviews();
   }
 });
 
@@ -398,8 +465,12 @@ render();
   document.addEventListener('keydown',function(e){
     if(!resolveFn)return;
     if(e.key==='Escape'){e.preventDefault();close(false);}
-    else if(e.key==='Enter'){e.preventDefault();close(true);}
-  });
+    else if(e.key==='Enter'){
+      e.preventDefault();
+      var cancelBtn=document.getElementById('confirm-cancel');
+      close(document.activeElement!==cancelBtn);
+    }
+  },true);
 })();
 </script>
 

@@ -336,9 +336,14 @@ function toast(msg){const t=document.getElementById('toast');t.textContent=msg;t
 document.querySelectorAll('.copy-snip').forEach(el=>{
   el.addEventListener('click',async()=>{
     const txt=el.dataset.copy||'';
-    try{await navigator.clipboard.writeText(txt);}
-    catch(e){const ta=document.createElement('textarea');ta.value=txt;document.body.appendChild(ta);ta.select();document.execCommand('copy');ta.remove();}
-    toast('복사됨');
+    let ok=false;
+    try{
+      if(navigator.clipboard&&navigator.clipboard.writeText){await navigator.clipboard.writeText(txt);ok=true;}
+    }catch{}
+    if(!ok){
+      try{const ta=document.createElement('textarea');ta.value=txt;ta.style.cssText='position:fixed;opacity:0;pointer-events:none';document.body.appendChild(ta);ta.select();ok=!!document.execCommand('copy');ta.remove();}catch{}
+    }
+    toast(ok?'복사됨':'복사 실패');
   });
 });
 </script>

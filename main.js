@@ -4,6 +4,43 @@ const express = require('express');
 
 const PORT = 37642;
 let server = null;
+let serverPromise = null;
+let mainWindow = null;
+
+const ALLOWED_STATIC_FILES = new Set([
+  'index.html',
+  'cd_idea.html',
+  'archive.html',
+  'result_gallery.html',
+  'lora_lab.html',
+  'lora_lookup.html',
+  'asset_renamer.html',
+  'asset_coder.html',
+  'emotion_namer.html',
+  'tag_prep.html',
+  'lora_tips.html',
+  'win_tips.html',
+  'h3_prompt.html',
+  'prompt_lens.html',
+  'log_studio.html',
+  'drive_sync.js',
+  'favicon.ico'
+]);
+
+function isAllowedStaticPath(rawUrlPath) {
+  let decoded;
+  try { decoded = decodeURIComponent(String(rawUrlPath || '/')); }
+  catch (_) { return false; }
+  if (!decoded || decoded.includes('\0') || decoded.includes('\\')) return false;
+  const rel = decoded.replace(/^\/+/, '');
+  if (!rel) return true; // '/' -> index.html
+  const segments = rel.split('/').filter(Boolean);
+  if (!segments.length) return true;
+  if (segments.length !== 1) return false;
+  const fileLower = segments[0].toLowerCase();
+  if (fileLower === '.' || fileLower === '..' || fileLower.startsWith('.')) return false;
+  return ALLOWED_STATIC_FILES.has(fileLower);
+}
 
 // Local diagnostics only: no headers, bodies, Gist IDs, image data or note text.
 // Bounded asynchronous writes; any logging failure is isolated from app behavior.
@@ -183,21 +220,65 @@ async function memoDiagnosticsRoute(req, res) {
 }
 
 function startLocalServer() {
-  return new Promise((resolve, reject) => {
+  if (server && server.listening) {
+    return Promise.resolve(`http://127.0.0.1:${PORT}`);
+  }
+  if (serverPromise) return serverPromise;
+  serverPromise = new Promise((resolve, reject) => {
     const web = express();
     web.get('/__memo_diagnostics', memoDiagnosticsRoute);
 
-    // 현재 폴더의 html/js/css/png 등을 정적 파일로 제공
-    web.use(express.static(__dirname));
+    // 민감 파일(client_secret_*.json, backups/, main.js 등) 차단 후 허용된 앱 정적 파일만 제공
+    web.use((req, res, next) => {
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        res.sendStatus(405);
+        return;
+      }
+      if (!isAllowedStaticPath(req.path)) {
+        res.sendStatus(403);
+        return;
+      }
+      next();
+    });
+    web.use(express.static(__dirname, { dotfiles: 'deny', index: 'index.html' }));
 
-    server = web.listen(PORT, '127.0.0.1', () => {
+    let settled = false;
+    const srv = web.listen(PORT, '127.0.0.1', (err) => {
+      if (settled) return;
+      if (err) {
+        settled = true;
+        server = null;
+        serverPromise = null;
+        reject(err);
+        return;
+      }
+      settled = true;
+      server = srv;
       resolve(`http://127.0.0.1:${PORT}`);
     });
 
-    server.on('error', (err) => {
+    srv.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      server = null;
+      serverPromise = null;
       reject(err);
     });
+    srv.on('close', () => {
+      if (server === srv) server = null;
+      serverPromise = null;
+    });
   });
+  return serverPromise;
+}
+
+function closeLocalServer() {
+  const srv = server;
+  server = null;
+  serverPromise = null;
+  if (srv) {
+    try { srv.close(); } catch (_) {}
+  }
 }
 
 async function createWindow() {
@@ -218,21 +299,40 @@ async function createWindow() {
     },
   });
 
+  mainWindow = win;
+  win.on('closed', () => {
+    if (mainWindow === win) mainWindow = null;
+  });
+
   win.loadURL(`${baseUrl}/index.html`);
 
   // 필요하면 개발 중에만 켜기
   // win.webContents.openDevTools();
 }
 
-app.whenReady().then(() => {
-  createWindow().catch((err) => {
-    console.error(err);
-    app.quit();
+const gotSingleInstanceLock = typeof app.requestSingleInstanceLock === 'function' ? app.requestSingleInstanceLock() : true;
+if (!gotSingleInstanceLock) {
+  app.quit();
+} else {
+  if (typeof app.on === 'function') {
+    app.on('second-instance', () => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        if (mainWindow.isMinimized()) mainWindow.restore();
+        mainWindow.focus();
+      }
+    });
+  }
+
+  app.whenReady().then(() => {
+    createWindow().catch((err) => {
+      console.error(err);
+      app.quit();
+    });
   });
-});
+}
 
 app.on('window-all-closed', () => {
-  if (server) server.close();
+  closeLocalServer();
 
   if (process.platform !== 'darwin') {
     app.quit();
@@ -240,7 +340,7 @@ app.on('window-all-closed', () => {
 });
 
 app.on('before-quit', () => {
-  if (server) server.close();
+  closeLocalServer();
 });
 
 app.on('activate', () => {

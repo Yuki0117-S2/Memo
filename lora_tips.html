@@ -459,12 +459,12 @@ footer{margin-top:2rem;font-size:11px;color:var(--text3);text-align:center;lette
 
   function calc(n){
     var ppi=perImage(n);
-    var center=round100(n*ppi);
-    var min=round100(n*Math.max(ppi-4,8));
-    var max=round100(n*(ppi+4));
-    var sv=bestDivisor(center,500);          // 추천 총 스텝을 딱 나누는 저장 주기
-    var ckpt=center/sv;                      // 추천 지점까지의 저장 횟수
-    var maxAligned=Math.ceil(max/sv)*sv;     // 최대까지 돌릴 때 주기에 맞춘 종료 스텝
+    var center=Math.max(100,round100(n*ppi));
+    var min=Math.min(center,Math.max(100,round100(n*Math.max(ppi-4,8))));
+    var max=Math.max(center,round100(n*(ppi+4)));
+    var sv=Math.max(1,bestDivisor(center,500)); // 추천 총 스텝을 딱 나누는 저장 주기
+    var ckpt=center/sv;                         // 추천 지점까지의 저장 횟수
+    var maxAligned=Math.ceil(max/sv)*sv;        // 최대까지 돌릴 때 주기에 맞춘 종료 스텝
     return {ppi:ppi,center:center,min:min,max:max,
             sv:sv,ckpt:ckpt,maxAligned:maxAligned,maxCkpt:maxAligned/sv};
   }
@@ -544,7 +544,7 @@ footer{margin-top:2rem;font-size:11px;color:var(--text3);text-align:center;lette
   // 숫자칸 타이핑 중: 빈칸 허용(강제 1 안 함), 값 있으면 상한만 걸고 계산
   num.addEventListener('input',function(){
     var raw=num.value.trim();
-    if(raw===''){out.innerHTML='';return;}   // 다 지워도 1로 안 튕김
+    if(raw===''){out.innerHTML='';renderAnima(0);return;}   // 다 지워도 1로 안 튕김
     var v=parseInt(raw)||0;
     if(v>2000){v=2000;num.value=2000;}
     if(v>=1){range.value=Math.min(600,Math.max(10,v));render(v);}

@@ -503,13 +503,13 @@ const V={
   {ko:'시선을 옆으로 피한다',en:'lets their eyes flick away to the side in a brief, restless glance'},
   {ko:'다시 시선을 되돌린다',en:'turns their eyes back to the lens, steadier now'},
   {ko:'고개를 푹 숙인다',en:'drops their head, chin tucking toward the chest, hair falling forward to partially veil the face'},
-  {ko:'얼굴이 붉어진다',en:'a faint blush spreads across their cheeks and the bridge of the nose'},
-  {ko:'어깨가 움츠러든다',en:'their shoulders draw inward'},
-  {ko:'눈썹이 살짝 올라간다',en:'one eyebrow lifts a millimeter, the faintest dry amusement at the corner of the mouth'},
+  {ko:'얼굴이 붉어진다',en:'a faint blush spreads across their cheeks and the bridge of the nose',full:1},
+  {ko:'어깨가 움츠러든다',en:'their shoulders draw inward',full:1},
+  {ko:'눈썹이 살짝 올라간다',en:'one eyebrow lifts a millimeter, the faintest dry amusement at the corner of the mouth',full:1},
   {ko:'다른 데를 보며 무심하다',en:'stays turned slightly away, attention elsewhere, composed and unhurried'},
   {ko:'숨을 한 번 고른다',en:'takes a single steadying breath'},
-  {ko:'눈이 살짝 커진다',en:'their eyes widen a fraction'},
-  {ko:'옅게 미소짓는다',en:'a small smile surfaces and settles'}],
+  {ko:'눈이 살짝 커진다',en:'their eyes widen a fraction',full:1},
+  {ko:'옅게 미소짓는다',en:'a small smile surfaces and settles',full:1}],
  voice:[N,
   {g:'남성 청년',ko:'밝은 테너 · 연극적 (루이풍)',en:'a light, clear tenor, airy and slightly theatrical in cadence, playful and never deep or gravelly',ph:'The young man with a light, clear tenor voice, airy and slightly theatrical, never deep or gravelly'},
   {g:'남성 청년',ko:'낮고 무심한 허스키 (아키토풍)',en:'a low, smooth, slightly husky tone with a cool detached edge, restrained and unhurried, never bright or boyish',ph:'The young man with a low, smooth, slightly husky voice and a cool detached edge, never bright or boyish'},
@@ -594,8 +594,8 @@ const S={mode:'i2va',style:0,dur:5,sid:'S1',
  shots:[{ts:'',cut:0,cam:1,amp:0,spd:0,acts:[],free:''}]};
 
 const $=id=>document.getElementById(id);
-const hasKo=s=>/[\u3131-\uD79D]/.test(s||'');
-function esc(s){return (s||'').replace(/"/g,'&quot;')}
+const hasKo=s=>/[\u1100-\u11FF\u3131-\u318E\uA960-\uA97C\uAC00-\uD7A3\uD7B0-\uD7FB]/.test(s||'');
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));}
 function fillSel(el,list,key){
  let html='',open=null;
  list.forEach((o,i)=>{
@@ -626,7 +626,7 @@ function renderShots(){
    <div style="margin-top:8px"><div class="opt-label">동작 · 표정 <span class="sub">· 고른 순서대로 이어진다</span></div>
     <div class="chks" data-s="${i}" data-f="acts"></div></div>
    <div style="margin-top:8px"><div class="opt-label">추가 묘사 <span class="sub">· 한국어 가능</span></div>
-    <textarea class="tx" data-s="${i}" data-f="free" placeholder="직접 적을 내용">${s.free}</textarea></div>
+    <textarea class="tx" data-s="${i}" data-f="free" placeholder="직접 적을 내용">${esc(s.free)}</textarea></div>
   </div>`).join('');
  S.shots.forEach((s,i)=>{
   [['cam','camType'],['amp','camAmp'],['spd','camSpd'],['cut','cut']].forEach(([f,src])=>{
@@ -644,7 +644,13 @@ function renderShots(){
   const fr=document.querySelector(`textarea[data-s="${i}"][data-f="free"]`);
   fr.oninput=()=>{s.free=fr.value;build();};
  });
- $('shots').querySelectorAll('[data-del]').forEach(b=>b.onclick=()=>{S.shots.splice(+b.dataset.del,1);if(S.dshot>=S.shots.length)S.dshot=S.shots.length-1;renderShots();renderDShot();build();});
+ $('shots').querySelectorAll('[data-del]').forEach(b=>b.onclick=()=>{
+  const delIdx=+b.dataset.del;
+  S.shots.splice(delIdx,1);
+  if(delIdx<S.dshot)S.dshot--;
+  else if(S.dshot>=S.shots.length)S.dshot=Math.max(0,S.shots.length-1);
+  renderShots();renderDShot();build();
+ });
 }
 function renderDShot(){
  const el=$('p-dshot');
@@ -660,7 +666,7 @@ function renderSubjects(){
    <div class="card-h"><div class="card-t">&lt;Subject ${i+1}&gt;</div>
     <button class="btn mini del" data-dsub="${i}">삭제</button></div>
    <div style="margin-bottom:8px"><div class="opt-label">정의 <span class="sub">· 한국어 가능</span></div>
-    <textarea class="tx" data-sub="${i}" data-f="desc" placeholder="the young man in <Picture 1>, with short dark hair and a school uniform">${s.desc}</textarea></div>
+    <textarea class="tx" data-sub="${i}" data-f="desc" placeholder="the young man in <Picture 1>, with short dark hair and a school uniform">${esc(s.desc)}</textarea></div>
    <div class="row three">
     <div><div class="opt-label">출처 Picture #</div><input class="tx" type="number" min="1" max="9" data-sub="${i}" data-f="pic" value="${s.pic}"></div>
     <div><div class="opt-label">보존 관계</div><select class="pick" data-sub="${i}" data-f="keep"></select></div>
@@ -705,26 +711,30 @@ function renderAudios(){
 
 /* ===== 조립 ===== */
 function g(k,f){const o=V[k][S[k]];return o?o[f]:null;}
+function gKo(k){const o=V[k][S[k]];return (o&&o.en)?o.ko:'';}
 function cap(s){return s?s.charAt(0).toUpperCase()+s.slice(1):s;}
 function freeEn(t){return t?(hasKo(t)?`«번역해서 넣기: ${t}»`:t):'';}
 function joinEn(a){a=a.filter(Boolean);if(a.length<2)return a[0]||'';return a.slice(0,-1).join(', ')+', and '+a[a.length-1];}
-function fmtDur(){const d=parseFloat(S.dur)||5;return d.toFixed(2);}
+function fmtDur(){const d=parseFloat(S.dur);return (Number.isFinite(d)&&d>0?d:5).toFixed(2);}
 
 function camSentence(s){
  const t=V.camType[s.cam]?V.camType[s.cam].en:null;if(!t)return['',''];
- const a=V.camAmp[s.amp]?V.camAmp[s.amp].en:'',p=V.camSpd[s.spd]?V.camSpd[s.spd].en:'';
- const ko=[V.camType[s.cam].ko,V.camAmp[s.amp]?V.camAmp[s.amp].ko:'',V.camSpd[s.spd]?V.camSpd[s.spd].ko:''].filter(Boolean).join(' ');
+ const a=V.camAmp[s.amp]&&V.camAmp[s.amp].en?V.camAmp[s.amp].en:'';
+ const p=V.camSpd[s.spd]&&V.camSpd[s.spd].en?V.camSpd[s.spd].en:'';
+ const aKo=V.camAmp[s.amp]&&V.camAmp[s.amp].en?V.camAmp[s.amp].ko:'';
+ const pKo=V.camSpd[s.spd]&&V.camSpd[s.spd].en?V.camSpd[s.spd].ko:'';
+ const ko=[V.camType[s.cam].ko,aKo,pKo].filter(Boolean).join(' ');
  return [[t,a,p].filter(Boolean).join(' '),ko];
 }
 function dialogueEn(){
  if(!S.line.trim())return['',''];
  const lang=V.lang[S.lang].en,langKo=V.lang[S.lang].ko;
  const vb=V.verb[S.verb].en,vbKo=V.verb[S.verb].ko;
- const dl=g('delivery','en'),dlKo=g('delivery','ko');
- const vo=V.voice[S.voice],ref2=S.mode==='ref2va';
+ const dl=g('delivery','en'),dlKo=gKo('delivery');
+ const vo=V.voice[S.voice],hasVo=!!(vo&&vo.en),ref2=S.mode==='ref2va';
  let who,whoKo;
- if(ref2){who=`<Subject 1> (${S.sid})`+(vo&&vo.en?`, speaking in ${vo.en},`:',');whoKo=`<Subject 1> (${S.sid})`+(vo&&vo.ko?`가 ${vo.ko}으로`:'가');}
- else{who=(vo&&vo.ph?vo.ph:'The speaker')+` (${S.sid})`;whoKo=(vo&&vo.ko?vo.ko+' 화자':'화자')+` (${S.sid})`;}
+ if(ref2){who=`<Subject 1> (${S.sid})`+(hasVo?`, speaking in ${vo.en},`:'');whoKo=`<Subject 1> (${S.sid})`+(hasVo?`가 ${vo.ko}으로`:'가');}
+ else{who=(hasVo&&vo.ph?vo.ph:'The speaker')+` (${S.sid})`;whoKo=(hasVo?vo.ko+' 화자':'화자')+` (${S.sid})`;}
  const en=`${who} ${vb}${dl?' '+dl:''}, <d>[${lang}] ${S.line.trim()}</d>`;
  const ko=`${whoKo} ${dlKo?dlKo+' ':''}${langKo}로 <d>[${langKo}] ${S.line.trim()}</d>${S.lineKo?` (${S.lineKo})`:''} 라고 ${vbKo.replace(/\s*\(.*\)/,'')}`;
  return [en,ko];
@@ -736,6 +746,19 @@ function alignLine(){
  if(S.mode==='l2va')return[`How the reference pictures align with the target video — <Picture 1> (from [Shot ${last}]) aligns with the ${d}-second mark of the target video.`,`<Picture 1>은 ${d}초 지점(Shot ${last})에 정렬된다.`];
  return ['',''];
 }
+function formatActionsEn(actIdxs){
+ const items=actIdxs.map(k=>V.action[k]).filter(o=>o&&o.en);
+ if(!items.length)return '';
+ const sentences=[];
+ let verbs=[];
+ const flushVerbs=()=>{if(verbs.length){sentences.push(`The subject ${joinEn(verbs)}.`);verbs=[];}};
+ items.forEach(o=>{
+  if(o.full){flushVerbs();sentences.push(cap(o.en)+'.');}
+  else verbs.push(o.en);
+ });
+ flushVerbs();
+ return sentences.join(' ');
+}
 function shotsBody(withStyleInline){
  const EN=[],KO=[];
  const [dEn,dKo]=dialogueEn();
@@ -743,15 +766,31 @@ function shotsBody(withStyleInline){
   let en=`[Shot ${i+1}] `,ko=`[Shot ${i+1}] `;
   if(i>0){const ts=s.ts.trim()||'00:00.000';en+=`At ${ts}, ${V.cut[s.cut].en} `;ko+=`${ts}에 ${V.cut[s.cut].ko}되어 `;}
   if(i===0){
-   if(withStyleInline){en+=V.style[S.style].en+', ';ko+=V.style[S.style].ko+', ';}
+   const stylePrefEn=withStyleInline?V.style[S.style].en+', ':'';
+   const stylePrefKo=withStyleInline?V.style[S.style].ko+', ':'';
    const lens=g('lens','en'),sp=g('space','en'),li=g('light','en'),gr=g('grade','en');
-   if(lens){en+=`${i>0?lens.charAt(0).toLowerCase()+lens.slice(1):lens} ${sp||'the scene'}`;ko+=`${g('lens','ko')}으로 ${g('space','ko')||'장면'}`;}
+   const lensKo=gKo('lens'),spKo=gKo('space'),liKo=gKo('light'),grKo=gKo('grade');
    const amb2=[li,gr].filter(Boolean);
-   if(amb2.length){en+=` under ${joinEn(amb2)}`;ko+=` — ${[g('light','ko'),g('grade','ko')].filter(Boolean).join(', ')}`;}
-   en+='. ';ko+='. ';
+   const amb2Ko=[liKo,grKo].filter(Boolean);
+   let openEn='',openKo='';
+   if(lens){
+    openEn=`${lens} ${sp||'the scene'}${amb2.length?' under '+joinEn(amb2):''}`;
+    openKo=`${lensKo}으로 ${spKo||'장면'}${amb2Ko.length?' — '+amb2Ko.join(', '):''}`;
+   }else if(sp||amb2.length){
+    openEn=`${sp?`The scene is set in ${sp}`:'The scene is lit'}${amb2.length?' under '+joinEn(amb2):''}`;
+    openKo=[spKo,amb2Ko.join(', ')].filter(Boolean).join(' — ');
+   }
+   if(openEn){
+    en+=stylePrefEn+(stylePrefEn?openEn.charAt(0).toLowerCase()+openEn.slice(1):openEn)+'. ';
+    ko+=stylePrefKo+openKo+'. ';
+   }else if(withStyleInline){
+    en+=V.style[S.style].en+'. ';
+    ko+=V.style[S.style].ko+'. ';
+   }
   }
-  const acts=s.acts.map(k=>V.action[k].en),actsKo=s.acts.map(k=>V.action[k].ko);
-  if(acts.length){en+=`The subject ${joinEn(acts)}. `;ko+=`인물은 ${actsKo.join(', ')}. `;}
+  const actEn=formatActionsEn(s.acts);
+  const actsKo=s.acts.map(k=>V.action[k]&&V.action[k].en?V.action[k].ko:'').filter(Boolean);
+  if(actEn){en+=actEn+' ';ko+=`인물은 ${actsKo.join(', ')}. `;}
   const [cEn,cKo]=camSentence(s);
   if(cEn){en+=cEn+'. ';ko+=cKo+'. ';}
   if(i===S.dshot&&dEn){
@@ -801,7 +840,7 @@ function build(){
   /* 3 retention_analysis */
   const ra=[],raKo=[];
   S.subjects.forEach((s,i)=>{
-   const sh=(s.shots||'1').split(',').map(x=>`[Shot ${x.trim()}]`).join(', ');
+   const sh=(s.shots||'1').split(',').map(x=>x.trim()).filter(Boolean).map(x=>`[Shot ${x}]`).join(', ')||'[Shot 1]';
    ra.push(`<Subject ${i+1}> (appears in ${sh}): ${s.keep} - the referenced appearance and identity are retained as defined.`);
    raKo.push(`<Subject ${i+1}> (${sh} 등장): ${s.keep} — 정의된 외형·정체성 유지.`);
   });
@@ -831,9 +870,22 @@ function build(){
 
  const en=EN.join('\n\n');
  $('out-en').value=en;$('out-ko').value=KO.join('\n\n');
- const w=en.trim().split(/\s+/).filter(Boolean).length;
- const el=$('wc');el.textContent=w+' words';
- el.className='wc'+(S.mode==='ref2va'&&w<350?' warn':'');
+ updateWordCount(en);
+}
+function updateWordCount(text){
+ const src=text==null?$('out-en').value:text;
+ const el=$('wc');
+ if(S.mode==='ref2va'){
+  const m=src.match(/detailed_description:\s*\n([\s\S]*?)(?:\n\noverall_soundscape:|$)/);
+  const body=m?m[1]:src;
+  const w=body.trim().split(/\s+/).filter(Boolean).length;
+  el.textContent=w+' words (detailed_description)';
+  el.className='wc'+(w<350||w>500?' warn':'');
+ }else{
+  const w=src.trim().split(/\s+/).filter(Boolean).length;
+  el.textContent=w+' words';
+  el.className='wc';
+ }
 }
 
 /* ===== 초기화 ===== */
@@ -841,7 +893,7 @@ function syncMode(){
  $('mode-hint').textContent=HINT[S.mode];
  const r=S.mode==='ref2va';
  ['pn-subjects','pn-audio','pn-summary'].forEach(id=>$(id).classList.toggle('hide',!r));
- $('t-dur').parentElement.classList.toggle('hide',S.mode==='t2va'||S.mode==='i2va');
+ $('t-dur').parentElement.classList.toggle('hide',S.mode==='t2va'||S.mode==='i2va'||S.mode==='ref2va');
 }
 ['style','light','grade','lens','space','lang','verb','delivery','voice'].forEach(k=>fillSel($('p-'+k),V[k],k));
 chips($('chk-dopt'),DOPT,'dopt');chips($('chk-amb'),AMB,'amb');chips($('chk-task'),TASKS,'tasks');
@@ -852,14 +904,19 @@ $('t-dur').oninput=e=>{S.dur=e.target.value;build();};
 $('t-line').oninput=e=>{S.line=e.target.value;build();};
 $('t-line-ko').oninput=e=>{S.lineKo=e.target.value;build();};
 $('t-summary').oninput=e=>{S.summary=e.target.value;build();};
+$('out-en').addEventListener('input',()=>updateWordCount());
 $('btn-add-shot').onclick=()=>{S.shots.push({ts:'',cut:0,cam:1,amp:0,spd:0,acts:[],free:''});renderShots();renderDShot();build();};
 $('btn-add-subj').onclick=()=>{S.subjects.push({desc:'',pic:S.subjects.length+1,keep:'fully_preserved',shots:'1'});renderSubjects();build();};
 $('btn-add-aud').onclick=()=>{S.audios.push({role:'timbre',keep:'reference',subj:1});renderAudios();build();};
 $('btn-reset').onclick=()=>location.reload();
 
-function toast(m){const t=$('toast');t.textContent=m;t.classList.add('on');setTimeout(()=>t.classList.remove('on'),1500);}
-function copy(id,l){const v=$(id).value;if(!v.trim()){toast('내용 없음');return;}
- navigator.clipboard.writeText(v).then(()=>toast(l+' 복사됨')).catch(()=>{$(id).select();document.execCommand('copy');toast(l+' 복사됨');});}
+function toast(m){const t=$('toast');t.textContent=m;t.classList.add('on');clearTimeout(toast._t);toast._t=setTimeout(()=>t.classList.remove('on'),1500);}
+function copy(id,l){
+ const v=$(id).value;if(!v.trim()){toast('내용 없음');return;}
+ const fallback=()=>{try{$(id).select();const ok=document.execCommand('copy');toast(ok?(l+' 복사됨'):'복사 실패');}catch(_){toast('복사 실패');}};
+ if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(v).then(()=>toast(l+' 복사됨')).catch(fallback);}
+ else fallback();
+}
 $('btn-copy-en').onclick=()=>copy('out-en','영어');
 $('btn-copy-ko').onclick=()=>copy('out-ko','한국어');
 
@@ -869,6 +926,7 @@ S.dshot=1;S.line='なに？';S.lineKo='뭐야?';S.lang=0;S.voice=1;S.delivery=1;
 S.dopt=['minimal','noback','hold'];
 S.subjects=[{desc:'the young man in <Picture 1>, with his hairstyle, facial features, and outfit as shown',pic:1,keep:'fully_preserved',shots:'1,2'}];
 ['style','light','grade','lens','space','lang','verb','delivery','voice'].forEach(k=>$('p-'+k).value=S[k]);
+$('t-line').value=S.line;$('t-line-ko').value=S.lineKo;$('t-dur').value=S.dur;$('p-sid').value=S.sid;
 chips($('chk-dopt'),DOPT,'dopt');
 syncMode();renderShots();renderDShot();renderSubjects();renderAudios();build();
 </script>

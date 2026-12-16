@@ -180,19 +180,51 @@ const STEALTH_SIG_LEN=15;
 function readAsArrayBuffer(file){return new Promise((res,rej)=>{const r=new FileReader();r.onload=()=>res(r.result);r.onerror=rej;r.readAsArrayBuffer(file)})}
 function readAsDataURL(file){return new Promise((res,rej)=>{const r=new FileReader();r.onload=()=>res(r.result);r.onerror=rej;r.readAsDataURL(file)})}
 function textDecoder(bytes){try{return new TextDecoder('utf-8').decode(bytes)}catch(e){return ''}}
-function parsePngText(buffer){
+async function inflateZlibBytes(bytes,maxBytes=16*1024*1024){
+  if(typeof DecompressionStream==='undefined')return null;
+  const ds=new DecompressionStream('deflate');
+  const reader=new Blob([bytes]).stream().pipeThrough(ds).getReader();
+  const chunks=[]; let total=0;
+  try{
+    for(;;){
+      const {done,value}=await reader.read();
+      if(done)break;
+      total+=value.length;
+      if(total>maxBytes){try{await reader.cancel();}catch(_){}return null;}
+      chunks.push(value);
+    }
+  }catch(_){return null;}
+  const out=new Uint8Array(total); let o=0;
+  for(const c of chunks){out.set(c,o);o+=c.length;}
+  return out;
+}
+async function parsePngText(buffer){
   const dv=new DataView(buffer); const u8=new Uint8Array(buffer); const sig=[137,80,78,71,13,10,26,10];
   for(let i=0;i<8;i++){if(u8[i]!==sig[i])return {}};
   let off=8, out={};
-  while(off+8<=u8.length){
+  while(off+12<=u8.length){
     const len=dv.getUint32(off); off+=4; const type=textDecoder(u8.slice(off,off+4)); off+=4;
-    if(off+len>u8.length)break; const data=u8.slice(off,off+len); off+=len+4;
+    if(off+len+4>u8.length)break; const data=u8.slice(off,off+len); off+=len+4;
     if(type==='tEXt'){
       const zero=data.indexOf(0); if(zero>0){const key=textDecoder(data.slice(0,zero)); const val=textDecoder(data.slice(zero+1)); out[key]=val;}
+    }else if(type==='zTXt'){
+      const zero=data.indexOf(0);
+      if(zero>0&&zero+2<=data.length&&data[zero+1]===0){
+        const key=textDecoder(data.slice(0,zero));
+        const inf=await inflateZlibBytes(data.slice(zero+2));
+        if(inf)out[key]=textDecoder(inf);
+      }
     }else if(type==='iTXt'){
-      let p=0; while(p<data.length&&data[p]!==0)p++; const key=textDecoder(data.slice(0,p)); p++;
-      const compFlag=data[p++]; p++; while(p<data.length&&data[p]!==0)p++; p++; while(p<data.length&&data[p]!==0)p++; p++;
+      let p=0; while(p<data.length&&data[p]!==0)p++; if(p>=data.length)continue; const key=textDecoder(data.slice(0,p)); p++;
+      if(p+2>data.length)continue;
+      const compFlag=data[p++], compMethod=data[p++];
+      while(p<data.length&&data[p]!==0)p++; if(p>=data.length)continue; p++;
+      while(p<data.length&&data[p]!==0)p++; if(p>=data.length)continue; p++;
       if(compFlag===0){out[key]=textDecoder(data.slice(p));}
+      else if(compFlag===1&&compMethod===0){
+        const inf=await inflateZlibBytes(data.slice(p));
+        if(inf)out[key]=textDecoder(inf);
+      }
     }
     if(type==='IEND')break;
   }
@@ -203,11 +235,25 @@ function parsePngText(buffer){
    (PNG의 tEXt 묶음과 동일한 {Title,Description,Software,Source,Generation time,Comment} 형태)
    ComfyUI 계열은 Make(0x010f)="Prompt:{...}" / ImageDescription(0x010e)="Workflow:{...}" 로 넣는다. */
 const EXIF_TYPE_SIZE={1:1,2:1,3:2,4:4,5:8,6:1,7:1,8:2,9:4,10:8,11:4,12:8};
-function exifDecodeValue(u8,dv,base,typ,cnt,valOff,little){
+function decodeUtf16(bytes,le){
+  const dvv=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+  let start=0, little=le;
+  if(bytes.length>=2){
+    if(bytes[0]===0xFE&&bytes[1]===0xFF){little=false;start=2;}
+    else if(bytes[0]===0xFF&&bytes[1]===0xFE){little=true;start=2;}
+  }
+  let out='';
+  for(let i=start;i+1<bytes.length;i+=2)out+=String.fromCharCode(dvv.getUint16(i,little));
+  return out.replace(/\u0000+$/,'');
+}
+function exifDecodeValue(u8,dv,base,typ,cnt,valOff,little,tag){
   const size=(EXIF_TYPE_SIZE[typ]||1)*cnt;
   let off=valOff;
   if(size>4){ off=base+dv.getUint32(valOff,little); }
   if(off<0||off+size>u8.length)return null;
+  if(tag===0x9c9c&&(typ===1||typ===7)){ // Windows XPComment: 항상 UTF-16LE
+    return decodeUtf16(u8.slice(off,off+size),true);
+  }
   if(typ===2){ // ASCII
     let end=off; const lim=off+size;
     while(end<lim&&u8[end]!==0)end++;
@@ -219,12 +265,8 @@ function exifDecodeValue(u8,dv,base,typ,cnt,valOff,little){
     if(/^ASCII/.test(head))raw=raw.slice(8);
     else if(/^UNICODE/.test(head)){
       const body=raw.slice(8);
-      try{
-        const dvv=new DataView(body.buffer,body.byteOffset,body.byteLength);
-        let out='';
-        for(let i=0;i+1<body.length;i+=2)out+=String.fromCharCode(dvv.getUint16(i,little));
-        return out.replace(/\u0000+$/,'');
-      }catch(e){ return textDecoder(body) }
+      try{ return decodeUtf16(body,little); }
+      catch(e){ return textDecoder(body) }
     }
     else if(/^JIS|^\u0000{8}/.test(head))raw=raw.slice(8);
     let end=raw.length; while(end>0&&raw[end-1]===0)end--;
@@ -256,7 +298,7 @@ function parseExifBlock(bytes){
           continue;
         }
         if(tag!==0x010e&&tag!==0x010f&&tag!==0x0131&&tag!==0x9286&&tag!==0x9c9c)continue;
-        const v=exifDecodeValue(u8,dv,0,typ,cnt,e+8,little);
+        const v=exifDecodeValue(u8,dv,0,typ,cnt,e+8,little,tag);
         if(typeof v==='string'&&v)raw[tag]=v;
       }
     };
@@ -277,13 +319,14 @@ function parseExifBlock(bytes){
       const m=String(v||'').match(new RegExp('^\\s*'+label+'\\s*:\\s*([\\s\\S]*)$','i'));
       return m?m[1]:'';
     };
+    const isJsonObj=s=>{const o=safeJson(s);return !!(o&&typeof o==='object'&&!Array.isArray(o));};
     const pv=strip(make,'prompt')||strip(desc,'prompt')||strip(uc,'prompt');
     const wv=strip(desc,'workflow')||strip(make,'workflow')||strip(uc,'workflow');
-    if(pv&&safeJson(pv))out.prompt=pv;
-    if(wv&&safeJson(wv))out.workflow=wv;
-    if(!out.prompt&&safeJson(make)&&!out.Comment)out.prompt=make;
-    if(!out.workflow&&safeJson(desc)&&!out.Comment)out.workflow=desc;
-    if(!out.Description&&desc&&!/^\s*workflow\s*:/i.test(desc)&&!safeJson(desc))out.Description=desc;
+    if(pv&&isJsonObj(pv))out.prompt=pv;
+    if(wv&&isJsonObj(wv))out.workflow=wv;
+    if(!out.prompt&&isJsonObj(make)&&!out.Comment)out.prompt=make;
+    if(!out.workflow&&isJsonObj(desc)&&!out.Comment)out.workflow=desc;
+    if(!out.Description&&desc&&!/^\s*workflow\s*:/i.test(desc)&&!isJsonObj(desc))out.Description=desc;
     if(!out.Software&&soft)out.Software=soft;
     return out;
   }catch(e){ return {} }
@@ -310,15 +353,18 @@ function parseJpegText(buffer){
   const u8=new Uint8Array(buffer), dv=new DataView(buffer);
   if(u8.length<4||u8[0]!==0xFF||u8[1]!==0xD8)return {};
   let off=2, out={};
-  while(off+4<=u8.length){
+  while(off+2<=u8.length){
     if(u8[off]!==0xFF)break;
-    const marker=u8[off+1];
-    if(marker===0xD8||marker===0x01||(marker>=0xD0&&marker<=0xD7)){off+=2;continue}
+    while(off<u8.length&&u8[off]===0xFF)off++;
+    if(off>=u8.length)break;
+    const marker=u8[off++];
+    if(marker===0xD8||marker===0x01||(marker>=0xD0&&marker<=0xD7))continue;
     if(marker===0xDA||marker===0xD9)break;           // 이미지 데이터 시작
-    const len=dv.getUint16(off+2,false);
-    if(len<2||off+2+len>u8.length)break;
-    const body=off+4, blen=len-2;
-    if(marker===0xE1&&textDecoder(u8.slice(body,body+4))==='Exif'){
+    if(off+2>u8.length)break;
+    const len=dv.getUint16(off,false);
+    if(len<2||off+len>u8.length)break;
+    const body=off+2, blen=len-2;
+    if(marker===0xE1&&blen>=4&&textDecoder(u8.slice(body,body+4))==='Exif'){
       Object.assign(out,parseExifBlock(u8.slice(body,body+blen)));
     }else if(marker===0xFE){                          // COM
       const c=textDecoder(u8.slice(body,body+blen));
@@ -340,10 +386,10 @@ function sniffImageKind(buffer){
   if(textDecoder(u8.slice(0,4))==='RIFF'&&textDecoder(u8.slice(8,12))==='WEBP')return 'webp';
   return '';
 }
-function parseImageText(buffer){
+async function parseImageText(buffer){
   try{
     const kind=sniffImageKind(buffer);
-    if(kind==='png')return parsePngText(buffer);
+    if(kind==='png')return await parsePngText(buffer);
     if(kind==='webp')return parseWebpText(buffer);
     if(kind==='jpeg')return parseJpegText(buffer);
     return {};
@@ -361,19 +407,50 @@ function findTextFrom(prompt,v,seen=new Set()){
   for(const val of Object.values(n.inputs||{})){const t=findTextFrom(prompt,val,seen); if(t)return t;}
   return '';
 }
-// 위젯 값이 외부 노드 링크([id,slot])로 연결돼 있으면 1칸 따라가 실제 값을 회수한다.
-// (PrimitiveFloat/INTConstant/JPS Settings 등으로 cfg·steps·sampler 를 분리 운용하는 워크플로 대응)
-function resolveWidget(prompt,val,depth){
+// 위젯 값이 외부 노드 링크([id,slot])로 연결돼 있으면 Reroute 등을 포함해 재귀 추적해 실제 값을 회수한다.
+function resolveWidget(prompt,val,depth,seen){
   depth=depth||0;
+  seen=seen||new Set();
   if(!Array.isArray(val)) return (val===undefined||val===null)?null:val;
-  if(depth>4) return null;
-  const src=prompt[val[0]]; if(!src||!src.inputs) return null;
+  if(depth>8) return null;
+  const id=String(val[0]);
+  if(seen.has(id)) return null;
+  seen.add(id);
+  const src=prompt[id]; if(!src||!src.inputs) return null;
   const slot=val[1];
-  const widgets=Object.values(src.inputs).filter(v=>typeof v==='number'||typeof v==='string'||typeof v==='boolean');
-  let picked = widgets.length<=1 ? widgets[0] : ((slot!=null&&widgets[slot]!==undefined)?widgets[slot]:widgets[0]);
-  return picked!==undefined?picked:null;
+  const vals=Object.values(src.inputs);
+  const widgets=vals.filter(v=>typeof v==='number'||typeof v==='string'||typeof v==='boolean');
+  if(widgets.length){
+    const picked = widgets.length<=1 ? widgets[0] : ((slot!=null&&widgets[slot]!==undefined)?widgets[slot]:widgets[0]);
+    if(picked!==undefined) return picked;
+  }
+  const links=vals.filter(v=>Array.isArray(v)&&v.length>=1);
+  for(const lk of links){
+    const res=resolveWidget(prompt,lk,depth+1,seen);
+    if(res!==null&&res!==undefined) return res;
+  }
+  return null;
 }
 function isEmptyLatentNode(n){return !!(n && /Empty.*Latent/i.test(cls(n)))}
+
+function walkUpstreamNodes(prompt,startVal,keyFilter,seen){
+  seen=seen||new Set();
+  const out=[];
+  const q=[];
+  const pushLink=v=>{const id=linkId(v);if(id&&!seen.has(id)){seen.add(id);q.push(id);}};
+  pushLink(startVal);
+  while(q.length){
+    const id=q.shift();
+    const n=prompt[id];
+    if(!n||typeof n!=='object')continue;
+    out.push([id,n]);
+    const ins=n.inputs||{};
+    const entries=Object.entries(ins);
+    const filtered=typeof keyFilter==='function'?keyFilter(entries,n):entries;
+    for(const [,val] of filtered) pushLink(val);
+  }
+  return out;
+}
 
 function pickPromptGraph(prompt){
   const entries=nodeEntries(prompt);
@@ -381,35 +458,72 @@ function pickPromptGraph(prompt){
   // ── 샘플러 선택: base latent 에 연결된 KSampler 우선(디테일러 오선택 방지), 없으면 ID 내림차순 폴백 ──
   const samplerCands=entries.filter(([id,n])=>/KSampler/i.test(cls(n))||('seed' in (n.inputs||{})&&'steps' in (n.inputs||{})));
   let samplerEntry=samplerCands.find(([id,n])=>{
-    const li=input(n,'latent_image'); return Array.isArray(li)&&isEmptyLatentNode(prompt[li[0]]);
+    const li=input(n,'latent_image');
+    return Array.isArray(li)&&walkUpstreamNodes(prompt,li).some(([,up])=>isEmptyLatentNode(up));
   });
   if(!samplerEntry) samplerEntry=[...samplerCands].sort((a,b)=>Number(b[0])-Number(a[0]))[0];
   const sampler=samplerEntry?.[1]||{}; const sin=sampler.inputs||{};
 
-  // ── 모델: CheckpointLoader 우선, 없으면 Anima UNETLoader ──
-  let model='';
-  const ckpts=entries.filter(([id,n])=>/CheckpointLoader/i.test(cls(n))).map(([id,n])=>input(n,'ckpt_name')).filter(Boolean);
-  if(ckpts[0]) model=ckpts[0];
-  else { const unet=entries.find(([id,n])=>/UNETLoader/i.test(cls(n))); if(unet) model=input(unet[1],'unet_name')||''; }
+  // 모델 체인은 model/unet 경로만 추적하고 clip/vae/conditioning 입력으로 새지 않도록 제한한다.
+  const modelKeyFilter=insEntries=>{
+    const modelKeys=insEntries.filter(([k,v])=>Array.isArray(v)&&/^(?:model|unet|base_model|model_\d+|guider|patcher)$/i.test(k));
+    if(modelKeys.length)return modelKeys;
+    return insEntries.filter(([k,v])=>Array.isArray(v)&&!/^(?:clip|vae|positive|negative|conditioning|latent|latent_image|image|mask|samples|control_net)/i.test(k));
+  };
+  const modelChain=Array.isArray(sin.model)?walkUpstreamNodes(prompt,sin.model,modelKeyFilter):[];
+  const latentChain=Array.isArray(sin.latent_image)?walkUpstreamNodes(prompt,sin.latent_image):[];
+  const extractModelFrom=list=>{
+    const ckpts=list.filter(([,n])=>/CheckpointLoader/i.test(cls(n))).map(([,n])=>resolveWidget(prompt,input(n,'ckpt_name'))).filter(v=>typeof v==='string'&&v);
+    if(ckpts[0]) return ckpts[0];
+    const unet=list.find(([,n])=>/UNETLoader/i.test(cls(n)));
+    if(unet){ const u=resolveWidget(prompt,input(unet[1],'unet_name')); if(typeof u==='string'&&u) return u; }
+    return '';
+  };
 
-  // ── 로라: 표준 LoraLoader + Power Lora Loader (rgthree) ──
-  const loras=[];
-  entries.filter(([id,n])=>/^LoraLoader/i.test(cls(n))).forEach(([id,n])=>{
-    const name=input(n,'lora_name'); if(name) loras.push({name,strength_model:input(n,'strength_model'),strength_clip:input(n,'strength_clip')});
-  });
-  const rg=entries.find(([id,n])=>/Power Lora Loader/i.test(cls(n)));
-  if(rg){ const ri=rg[1].inputs||{}; for(let k=1;k<=20;k++){ const lo=ri['lora_'+k]; if(lo&&lo.on&&lo.lora&&lo.lora!=='None'){ loras.push({name:lo.lora,strength_model:lo.strength,strength_clip:(lo.strengthTwo!=null?lo.strengthTwo:lo.strength)}); } } }
+  // ── 모델: 샘플러 model 체인 우선, 연결 없을 때만 전체 그래프 폴백 ──
+  let model=extractModelFrom(modelChain);
+  if(!model) model=extractModelFrom(entries);
 
-  // ── 해상도: base latent 노드 우선 ──
-  const latentEntry=entries.find(([id,n])=>isEmptyLatentNode(n));
+  // ── 로라: 샘플러 model 체인 우선 수집, 체인에 없을 때만 전체 그래프 폴백 ──
+  const collectLoras=list=>{
+    const res=[];
+    list.filter(([,n])=>/^LoraLoader/i.test(cls(n))).forEach(([,n])=>{
+      const name=resolveWidget(prompt,input(n,'lora_name'));
+      if(typeof name==='string'&&name) res.push({name,strength_model:resolveWidget(prompt,input(n,'strength_model')),strength_clip:resolveWidget(prompt,input(n,'strength_clip'))});
+    });
+    list.filter(([,n])=>/Power Lora Loader/i.test(cls(n))).forEach(([,n])=>{
+      const ri=n.inputs||{};
+      for(const [k,lo] of Object.entries(ri)){
+        if(!/^lora_\d+$/i.test(k))continue;
+        if(lo&&typeof lo==='object'&&lo.on&&lo.lora&&lo.lora!=='None'){
+          res.push({name:lo.lora,strength_model:lo.strength,strength_clip:(lo.strengthTwo!=null?lo.strengthTwo:lo.strength)});
+        }
+      }
+    });
+    return res;
+  };
+  let loras=collectLoras(modelChain);
+  if(!loras.length&&!modelChain.length) loras=collectLoras(entries);
+
+  // ── 해상도: 샘플러 latent_image 체인 우선, 없을 때만 전체 EmptyLatent 폴백 ──
+  const latentEntry=latentChain.find(([,n])=>isEmptyLatentNode(n)) || entries.find(([,n])=>isEmptyLatentNode(n));
   let width, height;
   if(latentEntry){ const li=latentEntry[1].inputs||{}; width=resolveWidget(prompt,li.width); height=resolveWidget(prompt,li.height); }
 
-  // ── 프롬프트 ──
-  let positive=findTextFrom(prompt,sin.positive); let negative=findTextFrom(prompt,sin.negative);
-  if(!positive||!negative){
-    const texts=entries.filter(([id,n])=>/CLIPTextEncode/i.test(cls(n))).map(([id,n])=>input(n,'text')).filter(Boolean);
-    if(!positive)positive=texts[0]||''; if(!negative)negative=texts[1]||'';
+  // ── 프롬프트: 샘플러에 명시적으로 연결된 negative/positive가 빈 문자열("")이면 무관한 노드로 덮어쓰지 않음 ──
+  const hasPosLink=Array.isArray(sin.positive);
+  const hasNegLink=Array.isArray(sin.negative);
+  let positive=hasPosLink?findTextFrom(prompt,sin.positive):'';
+  let negative=hasNegLink?findTextFrom(prompt,sin.negative):'';
+  if((!hasPosLink&&!positive)||(!hasNegLink&&!negative)){
+    const texts=entries.filter(([,n])=>/CLIPTextEncode/i.test(cls(n))).map(([,n])=>{
+      const raw=input(n,'text');
+      if(typeof raw==='string')return raw;
+      if(Array.isArray(raw))return findTextFrom(prompt,raw);
+      return '';
+    }).filter(s=>typeof s==='string'&&s.trim());
+    if(!hasPosLink&&!positive)positive=texts[0]||'';
+    if(!hasNegLink&&!negative)negative=texts[1]||'';
   }
 
   return {
@@ -431,36 +545,44 @@ function stealthBitsToBytes(bits,len){
   for(let i=0;i<n;i++){let v=0;for(let b=0;b<8;b++)v=(v<<1)|(bits[i*8+b]?1:0);out[i]=v}
   return out;
 }
-async function stealthGunzip(bytes){
+async function stealthGunzip(bytes,maxBytes=16*1024*1024){
   const ds=new DecompressionStream('gzip');
-  const stream=new Blob([bytes]).stream().pipeThrough(ds);
-  return new Uint8Array(await new Response(stream).arrayBuffer());
+  const reader=new Blob([bytes]).stream().pipeThrough(ds).getReader();
+  const chunks=[]; let total=0;
+  for(;;){
+    const {done,value}=await reader.read();
+    if(done)break;
+    total+=value.length;
+    if(total>maxBytes){try{await reader.cancel();}catch(_){}throw new Error('stealth gzip 크기 초과');}
+    chunks.push(value);
+  }
+  const out=new Uint8Array(total); let o=0;
+  for(const c of chunks){out.set(c,o);o+=c.length;}
+  return out;
 }
-async function readStealthAlpha(data,w,h){
+async function readStealthStream(nextBit,totalBits,allowedSigs){
   const sigBits=STEALTH_SIG_LEN*8;
+  if(totalBits<=sigBits+32)return null;
   const sbuf=new Uint8Array(sigBits);
   let idx=0,state='sig',plen=0,payload=null,compressed=false;
-  outer:
-  for(let x=0;x<w;x++){
-    for(let y=0;y<h;y++){
-      const a=data[(y*w+x)*4+3];
-      if(state==='sig'){
-        sbuf[idx++]=a&1;
-        if(idx===sigBits){
-          const sig=new TextDecoder().decode(stealthBitsToBytes(sbuf,sigBits));
-          if(!Object.prototype.hasOwnProperty.call(STEALTH_SIGS,sig))return null; // 일반 이미지는 120픽셀만 읽고 중단
-          compressed=STEALTH_SIGS[sig];state='len';idx=0;
-        }
-      }else if(state==='len'){
-        plen=(plen<<1)|(a&1);idx++;
-        if(idx===32){
-          if(!(plen>0&&plen<=w*h))return null;
-          payload=new Uint8Array(plen);idx=0;state='data';
-        }
-      }else{
-        payload[idx++]=a&1;
-        if(idx===plen)break outer;
+  const maxPayloadBits=totalBits-sigBits-32;
+  for(let bit=nextBit();bit>=0;bit=nextBit()){
+    if(state==='sig'){
+      sbuf[idx++]=bit;
+      if(idx===sigBits){
+        const sig=new TextDecoder().decode(stealthBitsToBytes(sbuf,sigBits));
+        if(!allowedSigs.includes(sig))return null;
+        compressed=STEALTH_SIGS[sig];state='len';idx=0;
       }
+    }else if(state==='len'){
+      plen=(plen<<1)|bit;idx++;
+      if(idx===32){
+        if(!(plen>0&&plen<=maxPayloadBits&&plen<=64*1024*1024))return null;
+        payload=new Uint8Array(plen);idx=0;state='data';
+      }
+    }else{
+      payload[idx++]=bit;
+      if(idx===plen)break;
     }
   }
   if(state!=='data'||idx!==plen)return null;
@@ -468,8 +590,29 @@ async function readStealthAlpha(data,w,h){
   if(compressed){try{raw=await stealthGunzip(raw)}catch(e){return null}}
   try{
     const o=JSON.parse(new TextDecoder().decode(raw));
-    return (o&&typeof o==='object')?o:null;
+    if(o&&typeof o==='object'&&!Array.isArray(o)){
+      if(o.Comment&&typeof o.Comment==='object')o.Comment=JSON.stringify(o.Comment);
+      return o;
+    }
+    return null;
   }catch(e){return null}
+}
+async function readStealthAlpha(data,w,h){
+  let x=0,y=0;
+  const alphaRes=await readStealthStream(()=>{
+    if(x>=w)return -1;
+    const bit=data[(y*w+x)*4+3]&1;
+    if(++y>=h){y=0;x++;}
+    return bit;
+  },w*h,['stealth_pnginfo','stealth_pngcomp']);
+  if(alphaRes)return alphaRes;
+  let rx=0,ry=0,ch=0;
+  return await readStealthStream(()=>{
+    if(rx>=w)return -1;
+    const bit=data[(ry*w+rx)*4+ch]&1;
+    if(++ch>=3){ch=0;if(++ry>=h){ry=0;rx++;}}
+    return bit;
+  },w*h*3,['stealth_rgbinfo','stealth_rgbcomp']);
 }
 async function readStealthFromFile(file){
   try{
@@ -512,7 +655,7 @@ function naiJoinPrompt(base,caps){
   return parts.join('\n');
 }
 function parseNaiMetadata(meta,via){
-  const c=safeJson(meta.Comment)||{};
+  const c=(meta.Comment&&typeof meta.Comment==='object')?meta.Comment:(safeJson(meta.Comment)||{});
   const vp=c.v4_prompt&&c.v4_prompt.caption, vn=c.v4_negative_prompt&&c.v4_negative_prompt.caption;
   // 검증 결과 Description === Comment.prompt === v4 base_caption (완전 일치) → 어느 쪽이든 안전
   const posBase=c.prompt||(vp&&vp.base_caption)||meta.Description||'';
@@ -559,7 +702,7 @@ function copyText(txt,label){
   const done=()=>toast((label||'복사')+' 완료');
   if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(txt).then(done).catch(()=>fallback())}
   else fallback();
-  function fallback(){try{const ta=document.createElement('textarea');ta.value=txt;ta.style.position='fixed';ta.style.opacity='0';document.body.appendChild(ta);ta.select();document.execCommand('copy');ta.remove();done()}catch(e){toast('복사 실패')}}
+  function fallback(){try{const ta=document.createElement('textarea');ta.value=txt;ta.style.position='fixed';ta.style.opacity='0';document.body.appendChild(ta);ta.select();const ok=document.execCommand('copy');ta.remove();if(ok)done();else toast('복사 실패');}catch(e){toast('복사 실패')}}
 }
 
 /* ── 상태 ── */
@@ -581,22 +724,24 @@ function r3(n){return Math.round(n*1000)/1000}
 
 function tokenizeNAI(src){
   const s=String(src||''); const out=[];
-  let buf='', mul=1; const numStack=[];
-  const eff=()=>mul*(numStack.length?numStack[numStack.length-1]:1);
+  let buf='', braceDepth=0, bracketDepth=0; const numStack=[];
+  const eff=()=>Math.pow(1.05,braceDepth-bracketDepth)*(numStack.length?numStack[numStack.length-1]:1);
   const flush=()=>{const t=buf.trim();if(t)out.push({text:t,weight:r3(eff())});buf=''};
   for(let i=0;i<s.length;i++){
     const ch=s[i];
     if(ch==='\\'){buf+=ch+(s[i+1]||'');i++;continue}
     if(ch===':'&&s[i+1]===':'){
-      const m=buf.match(/(-?\d+(?:\.\d+)?)\s*$/);
-      if(m){buf=buf.slice(0,buf.length-m[0].length);flush();numStack.push(parseFloat(m[1]))}
-      else{flush();numStack.pop();mul=1}   // 공식: :: 는 열린 괄호도 닫는다
+      const rest=s.slice(i+2);
+      const looksClose=/^\s*(?:,|\n|$)/.test(rest);
+      const m=!looksClose?buf.match(/^\s*(-?\d+(?:\.\d+)?)\s*$/):null;
+      if(m){buf='';numStack.push(parseFloat(m[1]));}
+      else{flush();if(numStack.length)numStack.pop();braceDepth=0;bracketDepth=0;}
       i++;continue;
     }
-    if(ch==='{'){flush();mul*=1.05;continue}
-    if(ch==='}'){flush();mul/=1.05;continue}
-    if(ch==='['){flush();mul/=1.05;continue}
-    if(ch===']'){flush();mul*=1.05;continue}
+    if(ch==='{'){flush();braceDepth++;continue}
+    if(ch==='}'){flush();if(braceDepth>0)braceDepth--;continue}
+    if(ch==='['){flush();bracketDepth++;continue}
+    if(ch===']'){flush();if(bracketDepth>0)bracketDepth--;continue}
     if(ch===','||ch==='\n'){flush();continue}
     buf+=ch;
   }
@@ -604,26 +749,82 @@ function tokenizeNAI(src){
   return out;
 }
 
-/* Anima / ComfyUI: 콤마 분해 후 (tag:weight) 판독. 이스케이프된 \( 는 태그의 일부로 둔다. */
-function tokenizeAnima(src){
-  const s=String(src||''); const out=[]; let buf='', depth=0;
-  const flush=()=>{
-    let t=buf.trim(); buf='';
-    if(!t)return;
-    let w=1, guard=0;
-    let m=t.match(/^\(([\s\S]+):\s*(-?\d+(?:\.\d+)?)\s*\)$/);
-    while(m&&guard++<4){ w*=parseFloat(m[2]); t=m[1].trim(); m=t.match(/^\(([\s\S]+):\s*(-?\d+(?:\.\d+)?)\s*\)$/); }
+/* Anima / ComfyUI: 깊이 인식 콤마 분해 + 다중 태그 그룹 (a, b:1.2) + 연속 괄호 + (tag)=1.1x 지원 */
+function tokenizeAnima(src,baseW=1){
+  const s=String(src||''); const out=[];
+  // 1) 짝이 맞는 괄호 범위만 depth로 묶고, 미닫힘 '(' 는 일반 문자로 취급해 전체 붕괴를 방지한다
+  const matchEnd=new Map(); const st=[];
+  for(let i=0;i<s.length;i++){
+    if(s[i]==='\\'){i++;continue;}
+    if(s[i]==='(')st.push(i);
+    else if(s[i]===')'&&st.length)matchEnd.set(st.pop(),i);
+  }
+  const splitTop=str=>{
+    const parts=[]; let buf='', d=0;
+    const ms=new Map(), stk=[];
+    for(let i=0;i<str.length;i++){
+      if(str[i]==='\\'){i++;continue;}
+      if(str[i]==='(')stk.push(i);
+      else if(str[i]===')'&&stk.length)ms.set(stk.pop(),i);
+    }
+    for(let i=0;i<str.length;i++){
+      const ch=str[i];
+      if(ch==='\\'){buf+=ch+(str[i+1]||'');i++;continue;}
+      if(ch==='('&&ms.has(i)){d++;buf+=ch;continue;}
+      if(ch===')'&&d>0){d--;buf+=ch;continue;}
+      if((ch===','||ch==='\n')&&d===0){if(buf.trim())parts.push(buf.trim());buf='';continue;}
+      buf+=ch;
+    }
+    if(buf.trim())parts.push(buf.trim());
+    return parts;
+  };
+  const findTopClose=(str,openIdx)=>{
+    let d=0;
+    for(let i=openIdx;i<str.length;i++){
+      if(str[i]==='\\'){i++;continue;}
+      if(str[i]==='(')d++;
+      else if(str[i]===')'){d--;if(d===0)return i;}
+    }
+    return -1;
+  };
+  const parseSegment=(seg,w)=>{
+    let t=seg.trim(); if(!t)return;
+    // 전체가 하나의 균형 괄호 (...) 로 감싸진 경우: (inner:weight) 또는 (inner) = 1.1x
+    if(t[0]==='('){
+      const end=findTopClose(t,0);
+      if(end===t.length-1){
+        const inner=t.slice(1,-1);
+        // inner 안에서 최상위(depth=0)의 마지막 ':' 뒤가 숫자인지 확인
+        let d=0, colon=-1;
+        for(let i=0;i<inner.length;i++){
+          if(inner[i]==='\\'){i++;continue;}
+          if(inner[i]==='(')d++;
+          else if(inner[i]===')'&&d>0)d--;
+          else if(inner[i]===':'&&d===0)colon=i;
+        }
+        let mult=1.1, body=inner;
+        if(colon>=0){
+          const tail=inner.slice(colon+1).trim();
+          if(/^-?\d+(?:\.\d+)?$/.test(tail)){mult=parseFloat(tail);body=inner.slice(0,colon);}
+        }
+        const sub=splitTop(body);
+        if(sub.length>1){sub.forEach(p=>parseSegment(p,w*mult));return;}
+        parseSegment(body,w*mult);
+        return;
+      }
+      // 연속된 괄호 그룹: (foo:1.2) (bar:0.8) 등
+      if(end>0){
+        const rest=t.slice(end+1).trim();
+        if(rest&&rest[0]==='('){
+          parseSegment(t.slice(0,end+1),w);
+          parseSegment(rest,w);
+          return;
+        }
+      }
+    }
     out.push({text:t,weight:r3(w)});
   };
-  for(let i=0;i<s.length;i++){
-    const ch=s[i];
-    if(ch==='\\'){buf+=ch+(s[i+1]||'');i++;continue}
-    if(ch==='('){depth++;buf+=ch;continue}
-    if(ch===')'){depth=Math.max(0,depth-1);buf+=ch;continue}
-    if((ch===','||ch==='\n')&&depth===0){flush();continue}
-    buf+=ch;
-  }
-  flush();
+  splitTop(s).forEach(seg=>parseSegment(seg,baseW));
   return out;
 }
 
@@ -752,7 +953,7 @@ function naiVersionLabel(source){
 }
 async function analyzeFile(file){
   const buffer=await readAsArrayBuffer(file);
-  let text=parseImageText(buffer);
+  let text=await parseImageText(buffer);
   let via='text';
   let out={name:file.name,size:file.size,kind:sniffImageKind(buffer)||'?'};
 
@@ -764,7 +965,7 @@ async function analyzeFile(file){
 
   if(isNai(text)){
     const info=parseNaiMetadata(text,via==='alpha'?'alpha':undefined);
-    const c=safeJson(text.Comment)||{};
+    const c=(text.Comment&&typeof text.Comment==='object')?text.Comment:(safeJson(text.Comment)||{});
     const vp=c.v4_prompt&&c.v4_prompt.caption, vn=c.v4_negative_prompt&&c.v4_negative_prompt.caption;
     out.gen='nai'; out.mode='nai'; out.via=via;
     out.ver=naiVersionLabel(text.Source);
@@ -773,13 +974,15 @@ async function analyzeFile(file){
     out.chars=naiCharCaptions(vp);
     out.negBase=c.uc||(vn&&vn.base_caption)||'';
     out.negChars=naiCharCaptions(vn);
+    const gtNum=Number(info.naiGenTime);
+    const gtStr=info.naiGenTime?(Number.isFinite(gtNum)?gtNum.toFixed(2)+'s':String(info.naiGenTime)):'';
     out.settings=[
       ['seed',info.seed],['steps',info.steps],['CFG (scale)',info.cfg],
       ['sampler',info.sampler],['noise schedule',info.scheduler],
       ['cfg rescale',info.naiCfgRescale],['uncond scale',info.naiUncondScale],
       ['SMEA',info.naiSmea],['strength (i2i)',info.denoise],
       ['해상도',(info.width&&info.height)?`${info.width} × ${info.height}`:''],
-      ['생성 시간',info.naiGenTime?Number(info.naiGenTime).toFixed(2)+'s':''],
+      ['생성 시간',gtStr],
       ['서명 해시',info.naiSigned?'있음':''],
       ['모델',text.Source||''],
       ['메타 경로',via==='alpha'?'알파 채널 (stealth pnginfo)':(out.kind||'').toUpperCase()+' 텍스트/EXIF']
@@ -787,7 +990,8 @@ async function analyzeFile(file){
     return out;
   }
 
-  const graph=safeJson(text.prompt);
+  const graphRaw=safeJson(text.prompt);
+  const graph=(graphRaw&&typeof graphRaw==='object'&&!Array.isArray(graphRaw))?graphRaw:null;
   if(graph||text.workflow){
     const g=graph?pickPromptGraph(graph):{};
     const model=String(g.model||'');
@@ -827,7 +1031,8 @@ function visibleItems(){
 }
 function renderChips(){
   const box=$('#ver-chips'); const vs=verList();
-  if(!items.length){box.innerHTML='';return}
+  if(!items.length){verFilter='전체';box.innerHTML='';return}
+  if(verFilter!=='전체'&&!vs.includes(verFilter))verFilter='전체';
   const mk=(v,n)=>`<button class="chip ${verFilter===v?'active':''}" data-ver="${esc(v)}">${esc(v)}<span class="cnt">${n}</span></button>`;
   box.innerHTML=mk('전체',items.length)+vs.map(v=>mk(v,items.filter(i=>(i.info.ver||'기타')===v).length)).join('');
   box.querySelectorAll('.chip').forEach(b=>b.onclick=()=>{
@@ -945,7 +1150,7 @@ function renderDetail(){
   $('#main').style.display='';
   const mode=it.info.mode;
   let html='';
-  if(!it.info.base&&!(it.info.chars||[]).length&&!it.info.negBase){
+  if(!it.info.base&&!(it.info.chars||[]).length&&!it.info.negBase&&!(it.info.negChars||[]).length){
     html=`<div class="empty-s big">이 파일에선 프롬프트를 못 읽었어.<br><span class="hint">${esc(it.info.name)} · ${bytesFmt(it.info.size)} · ${esc((it.info.kind||'?').toUpperCase())}</span></div>`;
   }else{
     html+=groupHTML('긍정 · 베이스',analyzePrompt(it.info.base,mode),mode,it.info.base);
@@ -953,8 +1158,9 @@ function renderDetail(){
     if(it.info.negBase)html+=groupHTML('부정 (Undesired Content)',analyzePrompt(it.info.negBase,mode),mode,it.info.negBase);
     (it.info.negChars||[]).forEach((c,i)=>{html+=groupHTML(`부정 · 캐릭터 ${i+1}`,analyzePrompt(c,mode),mode,c)});
     const posAll=[it.info.base].concat(it.info.chars||[]).filter(Boolean).join('\n');
-    html=`<div class="all-copy"><button class="mini wide" data-copy="${esc(posAll)}">긍정 전체 복사</button>
-      ${it.info.negBase?`<button class="mini wide" data-copy="${esc(it.info.negBase)}">부정 전체 복사</button>`:''}</div>`+html;
+    const negAll=[it.info.negBase].concat(it.info.negChars||[]).filter(Boolean).join('\n');
+    html=`<div class="all-copy">${posAll?`<button class="mini wide" data-copy="${esc(posAll)}">긍정 전체 복사</button>`:''}
+      ${negAll?`<button class="mini wide" data-copy="${esc(negAll)}">부정 전체 복사</button>`:''}</div>`+html;
   }
   L.innerHTML=html;
   R.innerHTML=`<div class="pane">
@@ -1058,19 +1264,25 @@ async function addFiles(fileList){
     }catch(e){console.warn('분석 실패',f.name,e);fail++}
   }
   busy=false; $('#drop').classList.remove('busy');
-  if(!selectedId&&items.length)selectedId=items[items.length-1].id;
+  if(!selectedId&&items.length){
+    const last=items[items.length-1];
+    selectedId=last.id;
+    if(verFilter!=='전체'&&(last.info.ver||'기타')!==verFilter)verFilter='전체';
+  }
   renderAll();
   toast(`${ok}장 읽음${fail?` · ${fail}장 실패`:''}`);
 }
 function initDrop(){
   const dz=$('#drop'), fi=$('#file');
+  const hasFiles=e=>!!(e.dataTransfer&&Array.prototype.indexOf.call(e.dataTransfer.types||[],'Files')>=0);
   dz.onclick=()=>fi.click();
   fi.onchange=()=>{addFiles(fi.files);fi.value=''};
-  ['dragenter','dragover'].forEach(ev=>document.addEventListener(ev,e=>{e.preventDefault();dz.classList.add('over')}));
+  ['dragenter','dragover'].forEach(ev=>document.addEventListener(ev,e=>{if(!hasFiles(e))return;e.preventDefault();dz.classList.add('over')}));
   ['dragleave','drop'].forEach(ev=>document.addEventListener(ev,e=>{
-    e.preventDefault();
+    if(ev==='drop'&&!hasFiles(e)){dz.classList.remove('over');return;}
+    if(hasFiles(e))e.preventDefault();
     if(ev==='drop'||e.relatedTarget===null)dz.classList.remove('over');
-    if(ev==='drop'&&e.dataTransfer&&e.dataTransfer.files)addFiles(e.dataTransfer.files);
+    if(ev==='drop'&&e.dataTransfer&&e.dataTransfer.files&&e.dataTransfer.files.length)addFiles(e.dataTransfer.files);
   }));
   document.addEventListener('paste',e=>{
     const fs=[...(e.clipboardData&&e.clipboardData.files||[])];

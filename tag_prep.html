@@ -360,13 +360,29 @@ const BUILTIN_PRESETS=[
 
 /* ---------- 변환 로직 ---------- */
 function splitRaw(raw,allowPosGroup=false){
+  const s=String(raw||'');
+  const matched=new Int8Array(s.length);
+  const stack=[];
+  for(let i=0;i<s.length;i++){
+    if(s[i]==='\\'){i++;continue;}
+    if(s[i]==='(')stack.push(i);
+    else if(s[i]===')'&&stack.length){
+      const o=stack.pop();
+      matched[o]=1;
+      matched[i]=-1;
+    }
+  }
   const tokens=[];
   let buf='';
   let inGroup=false;
+  let parenDepth=0;
   const push=()=>{const v=buf.trim();if(v)tokens.push(v);buf='';};
-  for(let i=0;i<raw.length;i++){
-    const ch=raw[i];
-    if(!inGroup&&(ch===','||ch==='\n')){push();continue;}
+  for(let i=0;i<s.length;i++){
+    const ch=s[i];
+    if(!inGroup&&parenDepth===0&&(ch===','||ch==='\n')){push();continue;}
+    if(ch==='\\'&&i+1<s.length){buf+=ch+s[i+1];i++;continue;}
+    if(matched[i]===1)parenDepth++;
+    else if(matched[i]===-1&&parenDepth>0)parenDepth--;
     buf+=ch;
     const t=buf.trim();
     if(!inGroup){
@@ -384,7 +400,7 @@ function spaceToUnderscore(t){return t.replace(/\s+/g,'_');}
 // 이미 \( 로 이스케이프된 건 건드리지 않음
 function escapeParen(t){return t.replace(/(?<!\\)\(/g,'\\(').replace(/(?<!\\)\)/g,'\\)');}
 function unescapeParen(t){return t.replace(/\\([()])/g,'$1');}
-function isLocalWeight(t){return /^\([^()]+:[+-]?(?:\d+(?:\.\d+)?|\.\d+)\)$/.test(t.trim());}
+function isLocalWeight(t){return /^\((?:\\.|[^()])+:[+-]?(?:\d+(?:\.\d+)?|\.\d+)\)$/.test(t.trim());}
 function stripNaiWrap(t){
   let v=t.trim();
   let changed=true;
@@ -396,7 +412,7 @@ function stripNaiWrap(t){
   return v;
 }
 function extractNaiNegative(t){
-  const m=t.trim().match(/^(-\d+(?:\.\d+)?)::(.+?)::$/);
+  const m=t.trim().match(/^(-\d+(?:\.\d+)?)::([\s\S]+?)::$/);
   return m?m[2].trim():null;
 }
 function extractPosWeightGroup(t){
@@ -458,13 +474,18 @@ function transformAnimaToNaiToken(t,o){
   let v=o.normspace?normalizeSpaces(t):t.trim();
   if(o.stripNai)v=stripNaiWrap(v);
   if(o.lower)v=v.toLowerCase();
-  if(o.dir==='u2s')v=underscoreToSpace(v,o.score);
-  else if(o.dir==='s2u')v=spaceToUnderscore(v);
   const weighted=o.naiWeight?parseLocalWeight(v):null;
   if(weighted){
-    const core=naiCoreToken(weighted.tag,o);
-    return naiWrapByWeight(core,weighted.weight);
+    const parts=splitRaw(weighted.tag).map(sub=>{
+      let sv=sub.trim();
+      if(o.dir==='u2s')sv=underscoreToSpace(sv,o.score);
+      else if(o.dir==='s2u')sv=spaceToUnderscore(sv);
+      return naiCoreToken(sv,o);
+    }).filter(Boolean);
+    return naiWrapByWeight(parts.join(', '),weighted.weight);
   }
+  if(o.dir==='u2s')v=underscoreToSpace(v,o.score);
+  else if(o.dir==='s2u')v=spaceToUnderscore(v);
   return naiCoreToken(v,o);
 }
 function transformToken(t,o){
@@ -644,27 +665,261 @@ $('#chk-nai-artist-strip').addEventListener('change',()=>{if($('#chk-nai-artist-
 $('#btn-clear').addEventListener('click',()=>{$('#input').value='';render();$('#input').focus();});
 
 /* ---------- 복사 ---------- */
+async function copyTextSafe(text,fallbackEl){
+  try{
+    if(navigator.clipboard&&navigator.clipboard.writeText){await navigator.clipboard.writeText(text);return true;}
+  }catch{}
+  try{
+    if(fallbackEl){
+      const wasRO=fallbackEl.hasAttribute('readonly');
+      if(wasRO)fallbackEl.removeAttribute('readonly');
+      fallbackEl.select();
+      const ok=!!document.execCommand('copy');
+      if(wasRO)fallbackEl.setAttribute('readonly','');
+      return ok;
+    }
+    const ta=document.createElement('textarea');ta.value=text;ta.style.cssText='position:fixed;opacity:0;pointer-events:none';
+    document.body.appendChild(ta);ta.select();const ok=!!document.execCommand('copy');ta.remove();return ok;
+  }catch{return false;}
+}
 $('#btn-copy').addEventListener('click',async()=>{
   const v=$('#output').value;
   if(!v){toast('복사할 게 없어');return;}
-  try{await navigator.clipboard.writeText(v);}
-  catch(e){const t=$('#output');t.removeAttribute('readonly');t.select();document.execCommand('copy');t.setAttribute('readonly','');}
+  const ok=await copyTextSafe(v,$('#output'));
+  if(!ok){toast('복사 실패');return;}
   const btn=$('#btn-copy');btn.textContent='복사됨!';btn.classList.add('copied');
   setTimeout(()=>{btn.textContent='복사';btn.classList.remove('copied');},1300);
 });
 $('#btn-copy-neg').addEventListener('click',async()=>{
   const v=$('#neg-output').value;
   if(!v){toast('복사할 negative가 없어');return;}
-  try{await navigator.clipboard.writeText(v);}
-  catch(e){const t=$('#neg-output');t.removeAttribute('readonly');t.select();document.execCommand('copy');t.setAttribute('readonly','');}
+  const ok=await copyTextSafe(v,$('#neg-output'));
+  if(!ok){toast('복사 실패');return;}
   const btn=$('#btn-copy-neg');btn.textContent='복사됨!';btn.classList.add('copied');
   setTimeout(()=>{btn.textContent='Negative 복사';btn.classList.remove('copied');},1300);
 });
 
 /* ---------- 프리셋 ---------- */
-function loadPresets(){try{return JSON.parse(localStorage.getItem(PRESET_KEY))||[];}catch(e){return [];}}
-function savePresets(arr){localStorage.setItem(PRESET_KEY,JSON.stringify(arr));}
-function renderPresetChip(p,{builtin=false,index=-1}={}){
+function isValidPresetItem(p){
+  return !!(p&&typeof p==='object'&&!Array.isArray(p)&&typeof p.name==='string'&&p.opts&&typeof p.opts==='object'&&!Array.isArray(p.opts));
+}
+function tpReadCommitted(r){
+  const s=localStorage;
+  if(r&&r.startsWith('c:')){
+    const tok=tpRevTok(r);
+    if(tok){
+      const b=s.getItem(tpBufKey(tok));
+      if(b!==null)return b;
+    }
+    const sn=s.getItem(PRESET_KEY+'.snap.'+r);
+    if(sn!==null)return sn;
+  }
+  return s.getItem(PRESET_KEY);
+}
+function readPresetsStrict(revOverride){
+  try{
+    const cur=typeof revOverride==='string'?revOverride:tpBestRev();
+    const raw=tpReadCommitted(cur);
+    if(raw===null||raw==='')return {ok:true,arr:[],raw};
+    const arr=JSON.parse(raw);
+    if(!Array.isArray(arr)||!arr.every(isValidPresetItem))throw new Error('프리셋 데이터 형식 오류');
+    return {ok:true,arr,raw};
+  }catch(error){return {ok:false,error};}
+}
+function loadPresets(){const r=readPresetsStrict();return r.ok?r.arr:[];}
+function canonicalJson(v){
+  return JSON.stringify(v,(_,x)=>x&&typeof x==='object'&&!Array.isArray(x)?Object.fromEntries(Object.keys(x).sort().map(k=>[k,x[k]])):x);
+}
+const TP_REV_KEY='tag_prep_presets_rev_v1',TP_WRITE_LEASE_MS=30000;
+const TP_LOCK_KEY=TP_REV_KEY+'.lock';
+const tpReadLock=()=>localStorage.getItem(TP_LOCK_KEY)||'';
+const tpReadRev=()=>localStorage.getItem(TP_REV_KEY)||'';
+const tpRevTok=r=>/^[wc]:\d+-([a-z0-9]+)$/i.exec(r)?.[1]||'';
+const tpMakeTok=()=>Math.random().toString(36).slice(2,10);
+const tpBufKey=tok=>PRESET_KEY+'.buf.'+tok;
+function tpDropBuf(tok){if(tok)try{localStorage.removeItem(tpBufKey(tok));}catch{}}
+function tpRevTs(r){return Number(/^[wc]:(\d+)-/.exec(r||'')?.[1]||0);}
+function tpOkKey(r){return PRESET_KEY+'.ok.'+r;}
+function tpDropOk(r){if(r)try{localStorage.removeItem(tpOkKey(r));}catch{}}
+function tpCmpRev(a,b){return tpRevTs(a)-tpRevTs(b)||(a===b?0:a<b?-1:1);}
+function tpBestRev(){
+  const s=localStorage,o=tpOkKey(''),cur=tpReadRev();
+  const live=r=>{const t=tpRevTok(r);return t&&s.getItem(tpBufKey(t))!==null;};
+  let best=cur.startsWith('c:')&&(live(cur)||s.getItem(PRESET_KEY+'.snap.'+cur)!==null)?cur:'';
+  try{
+    for(let i=s.length-1;i>=0;i--){
+      const k=s.key(i);
+      if(!k?.startsWith(o+'c:'))continue;
+      const r=k.slice(o.length);
+      if(live(r)&&(!best||tpCmpRev(r,best)>0))best=r;
+    }
+  }catch{}
+  return best||cur;
+}
+function tpHasPayload(r){
+  const s=localStorage,t=r&&tpRevTok(r);
+  return r&&r.startsWith('c:')&&((t&&s.getItem(tpBufKey(t))!==null)||s.getItem(PRESET_KEY+'.snap.'+r)!==null);
+}
+function tpPruneBufs(tok,keepRev,onlyIfCurrent){
+  try{
+    const s=localStorage,b=tpBufKey(''),o=tpOkKey(''),p=PRESET_KEY+'.snap.';
+    const keys=()=>Array.from({length:s.length},(_,i)=>s.key(i)||'');
+    for(const prefix of [o,p,b])for(const k of keys()){
+      if(!k.startsWith(prefix))continue;
+      const lk=tpReadLock(),best=tpBestRev(),cur=tpReadRev();
+      if(onlyIfCurrent&&keepRev&&best!==keepRev)return;
+      const r=k.slice(prefix.length);
+      if(!best||!r||[keepRev,best,cur].includes(r))continue;
+      if(prefix===b){
+        if(r===tok||[keepRev,best,cur,lk].some(v=>tpRevTok(v)===r))continue;
+        if(keys().some(x=>x.startsWith(o)&&tpRevTok(x.slice(o.length))===r))continue;
+      }else if(prefix===o&&(tpRevTs(r)>=tpRevTs(best)||tpCmpRev(r,best)>=0))continue;
+      s.removeItem(k);
+    }
+  }catch{}
+}
+function tpSnapshotNames(arr){
+  const grouped=Object.create(null),out=Object.create(null);
+  for(const x of arr||[]){
+    if(!x||typeof x.name!=='string')continue;
+    if(!grouped[x.name])grouped[x.name]=[];
+    grouped[x.name].push(x.opts);
+  }
+  for(const nm of Object.keys(grouped))out[nm]=canonicalJson(grouped[nm]);
+  return out;
+}
+function mutatePresetsSafe(mutator,opts){
+  let baseSnap=opts?.baseSnap||null,touched=null,nextSnap=null;
+  const targetName=typeof opts?.targetName==='string'?opts.targetName:'';
+  const hasConflict=curArr=>{
+    if(!touched||!baseSnap)return false;
+    const curSnap=tpSnapshotNames(curArr);
+    return touched.some(nm=>curSnap[nm]!==baseSnap[nm]);
+  };
+  let s;
+  try{s=localStorage;}catch(_){toast('⚠ 프리셋 저장 실패: 저장 공간이 부족하거나 잠겼어');return false;}
+  const k=PRESET_KEY,rk=TP_REV_KEY,lk=TP_LOCK_KEY,rev=tpReadRev,getLock=tpReadLock,data=()=>s.getItem(k);
+  for(let i=0;i<5;i++){
+    let rb,lb,claim,tok,final,r,beforeData,wrote=false;
+    try{
+      let rawRb=rev();rb=tpBestRev();lb=getLock();
+      const lts=tpRevTs(lb),ts=tpRevTs(rb),rawTs=tpRevTs(rawRb);
+      const stable=()=>rev()===rawRb&&tpBestRev()===rb;
+      if(rawRb.startsWith('w:')){
+        if(rawRb.endsWith('!')||Date.now()-rawTs<TP_WRITE_LEASE_MS)break;
+        if(stable())s.setItem(rk,rb!==rawRb?rb:'c:'+Date.now()+'-'+tpMakeTok());
+        continue;
+      }
+      if(lb.startsWith('w:')){
+        if(lb.endsWith('!')||Date.now()-lts<TP_WRITE_LEASE_MS)break;
+        if(getLock()===lb)s.removeItem(lk);
+        continue;
+      }
+      beforeData=data();r=readPresetsStrict(rb);
+      if(!r.ok){toast('⚠ 기존 프리셋을 읽지 못해 저장을 중단했어');return false;}
+      if(!stable()||lb!==getLock())continue;
+      if((opts?.baseSnap&&targetName&&tpSnapshotNames(r.arr)[targetName]!==opts.baseSnap[targetName])||hasConflict(r.arr)){
+        toast('⚠ 다른 탭에서 같은 이름의 프리셋이 먼저 변경돼 저장을 중단했어. 목록을 확인해줘.');
+        return false;
+      }
+      const next=mutator(r.arr.slice());
+      if(next===null)return true;
+      if(!touched){
+        const bs=baseSnap||tpSnapshotNames(r.arr),ns=tpSnapshotNames(next),names=Object.create(null);
+        for(const nm of Object.keys(bs))if(bs[nm]!==ns[nm])names[nm]=1;
+        for(const nm of Object.keys(ns))if(bs[nm]!==ns[nm])names[nm]=1;
+        if(targetName)names[targetName]=1;
+        baseSnap=bs;nextSnap=ns;touched=Object.keys(names);
+      }
+      const raw=JSON.stringify(next),claimTs=Math.max(Date.now(),Math.max(ts,rawTs,lts)+1);
+      tok=tpMakeTok();
+      claim='w:'+claimTs+'-'+tok;
+      final='c:'+(claimTs+1)+'-'+tok;
+      const releaseLock=()=>{try{if(claim&&getLock()===claim)s.removeItem(lk);}catch{}};
+      const lost=()=>{
+        if(getLock()===claim&&stable()&&data()===beforeData&&getLock()===claim&&stable())return false;
+        tpDropBuf(tok);releaseLock();
+        return true;
+      };
+      if(!stable()||getLock()!==lb)continue;
+      s.setItem(lk,claim);
+      if(lost())continue;
+      try{s.setItem(tpBufKey(tok),raw);}catch(e){
+        if(e.name!=='QuotaExceededError')throw e;
+        if(lost())continue;
+        tpPruneBufs(tok,rb);
+        if(lost())continue;
+        s.setItem(tpBufKey(tok),raw);
+      }
+      if(lost())continue;
+      if(!rb.startsWith('c:')||!tpHasPayload(rb)){
+        const snapVal=beforeData===null?'[]':beforeData;
+        const legacy=!rb.startsWith('c:');
+        const baseRev=legacy?'c:'+Math.max(1,claimTs-1)+'-b'+tok:rb;
+        const snap=k+'.snap.'+baseRev;
+        try{s.setItem(snap,snapVal);}catch(e){
+          if(e.name!=='QuotaExceededError')throw e;
+          if(lost())continue;
+          tpPruneBufs(tok,rb);
+          if(lost())continue;
+          s.setItem(snap,snapVal);
+        }
+        const discard=()=>{try{s.removeItem(snap);}catch{}};
+        if(lost()){if(legacy)discard();continue;}
+        if(legacy){
+          try{s.setItem(rk,baseRev);}catch(e){discard();throw e;}
+          const bNow=tpBestRev();
+          if(bNow!==baseRev){
+            try{if(bNow&&rev()===baseRev)s.setItem(rk,bNow);}catch{}
+            discard();tpDropBuf(tok);releaseLock();continue;
+          }
+          rawRb=baseRev;rb=baseRev;
+          if(lost())continue;
+        }
+      }
+      s.setItem(k,raw);wrote=true;
+      const intact=()=>s.getItem(tpBufKey(tok))===raw;
+      if(getLock()!==claim||tpBestRev()!==rb||!intact()||data()!==raw){tpDropBuf(tok);releaseLock();continue;}
+      s.setItem(tpOkKey(final),'1');
+      const published=tpBestRev()===final&&intact();
+      if(published)try{s.setItem(rk,final);}catch{}
+      if(!published||tpBestRev()!==final||!intact()){
+        const best=tpBestRev();
+        tpDropOk(final);
+        try{if(best&&best!==final&&rev()===final)s.setItem(rk,best);}catch{}
+        tpDropBuf(tok);releaseLock();
+        if(best&&best!==final&&tpCmpRev(best,final)>0){
+          const br=readPresetsStrict(best);
+          if(br.ok&&touched&&nextSnap){
+            const bs2=tpSnapshotNames(br.arr);
+            if(touched.every(nm=>bs2[nm]===nextSnap[nm]))return true;
+          }
+          if(!published)continue;
+          toast('⚠ 다른 탭에서 같은 이름의 프리셋이 먼저 변경됐어. 목록을 확인해줘.');
+          return false;
+        }
+        continue;
+      }
+      if(tpBestRev()===final)tpPruneBufs(tok,final,true);
+      if(tpBestRev()===final&&rev()!==final){try{s.setItem(rk,final);}catch{}}
+      releaseLock();
+      return true;
+    }catch(e){
+      try{
+        if(tpBestRev()!==final){tpDropOk(final);tpDropBuf(tok);}
+        if(claim&&getLock()===claim){
+          if(wrote&&tpBestRev()===rb){if(beforeData===null)s.removeItem(k);else s.setItem(k,beforeData);}
+          if(getLock()===claim)s.removeItem(lk);
+        }
+      }catch{}
+      toast('⚠ 프리셋 저장 실패: 저장 공간이 부족하거나 잠겼어');
+      return false;
+    }
+  }
+  toast('⚠ 다른 탭에서 프리셋이 변경 중이거나 저장이 잠겨 있어');
+  return false;
+}
+function renderPresetChip(p,{builtin=false}={}){
   const chip=document.createElement('span');
   chip.className='preset-chip'+(builtin?' builtin':'');
   const name=document.createElement('span');name.textContent=p.name;
@@ -674,22 +929,37 @@ function renderPresetChip(p,{builtin=false,index=-1}={}){
     const tag=document.createElement('span');tag.className='tag';tag.textContent='내장';chip.appendChild(tag);
   }else{
     const del=document.createElement('span');del.className='del';del.textContent='×';del.title='삭제';
-    del.addEventListener('click',e=>{e.stopPropagation();const a=loadPresets();a.splice(index,1);savePresets(a);renderPresets();});
+    del.addEventListener('click',e=>{e.stopPropagation();
+      let staleRemoved=false;
+      const targetOpts=canonicalJson(p.opts);
+      mutatePresetsSafe(a=>{
+        const idx=a.findIndex(x=>x.name===p.name&&canonicalJson(x.opts)===targetOpts);
+        if(idx<0){staleRemoved=true;return null;}
+        a.splice(idx,1);return a;
+      },{targetName:p.name});
+      renderPresets();
+      if(staleRemoved)toast('⚠ 다른 탭에서 변경됐거나 이미 삭제된 프리셋이야. 목록을 새로고침했어.');
+    });
     chip.appendChild(del);
   }
   return chip;
 }
 function renderPresets(){
-  const bar=$('#preset-bar'),arr=loadPresets();
+  const bar=$('#preset-bar'),r=readPresetsStrict(),arr=r.ok?r.arr:[];
   bar.innerHTML='';
   BUILTIN_PRESETS.forEach(p=>bar.appendChild(renderPresetChip(p,{builtin:true})));
-  arr.forEach((p,i)=>bar.appendChild(renderPresetChip(p,{index:i})));
+  arr.forEach(p=>bar.appendChild(renderPresetChip(p)));
 }
+window.addEventListener('storage',e=>{if(e.key===PRESET_KEY||e.key===TP_REV_KEY)renderPresets();});
 
 /* ---------- 프리셋 이름 모달 ---------- */
 const overlay=$('#overlay'),nameInput=$('#preset-name');
-function openModal(){nameInput.value='';overlay.classList.add('show');setTimeout(()=>nameInput.focus(),50);}
-function closeModal(){overlay.classList.remove('show');}
+let tpModalBaseSnap=null;
+function openModal(){
+  const r=readPresetsStrict();
+  tpModalBaseSnap=r.ok?tpSnapshotNames(r.arr):null;
+  nameInput.value='';overlay.classList.add('show');setTimeout(()=>nameInput.focus(),50);}
+function closeModal(){tpModalBaseSnap=null;overlay.classList.remove('show');}
 $('#btn-save').addEventListener('click',openModal);
 $('#modal-cancel').addEventListener('click',closeModal);
 overlay.addEventListener('click',e=>{if(e.target===overlay)closeModal();});
@@ -698,12 +968,17 @@ $('#modal-ok').addEventListener('click',confirmSave);
 function confirmSave(){
   const name=nameInput.value.trim();
   if(!name){toast('이름을 적어줘');return;}
-  const arr=loadPresets();
-  const idx=arr.findIndex(p=>p.name===name);
   const entry={name,opts:getOpts()};
-  if(idx>=0)arr[idx]=entry;else arr.push(entry);
-  savePresets(arr);renderPresets();closeModal();
+  const ok=mutatePresetsSafe(arr=>{
+    const idx=arr.findIndex(p=>p.name===name);
+    if(idx>=0)arr[idx]=entry;else arr.push(entry);
+    return arr;
+  },{targetName:name,baseSnap:tpModalBaseSnap});
+  renderPresets();
+  if(!ok)return false;
+  closeModal();
   toast('"'+name+'" 저장됨');
+  return true;
 }
 
 /* ---------- 토스트 ---------- */
@@ -714,9 +989,8 @@ function toast(msg){const t=$('#toast');t.textContent=msg;t.classList.add('show'
 document.querySelectorAll('.copy-snip').forEach(el=>{
   el.addEventListener('click',async()=>{
     const txt=el.dataset.copy||'';
-    try{await navigator.clipboard.writeText(txt);}
-    catch(e){const ta=document.createElement('textarea');ta.value=txt;document.body.appendChild(ta);ta.select();document.execCommand('copy');ta.remove();}
-    toast('복사됨');
+    const ok=await copyTextSafe(txt);
+    toast(ok?'복사됨':'복사 실패');
   });
 });
 

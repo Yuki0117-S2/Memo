@@ -963,7 +963,51 @@ function pushTabPrefs(){
 }
 
 function uid(){return 'i'+Date.now()+Math.random().toString(36).slice(2,6);}
-function esc(s){return (s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
+function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
+function safeImgSrc(s){if(typeof s!=='string')return '';const t=s.trim();return /^(data:image\/|blob:|https?:\/\/)/i.test(t)?t:'';}
+async function copyTextSafe(text){
+  const str=String(text==null?'':text);
+  if(navigator.clipboard&&navigator.clipboard.writeText){
+    try{await navigator.clipboard.writeText(str);return true;}catch(_){}
+  }
+  try{
+    const ta=document.createElement('textarea');ta.value=str;ta.style.cssText='position:fixed;left:-9999px';
+    document.body.appendChild(ta);ta.select();const ok=document.execCommand('copy');ta.remove();return !!ok;
+  }catch(_){return false;}
+}
+function cdImgSig(s){
+  if(typeof s!=='string'||!s)return '';
+  let h1=0x811c9dc5, h2=0x9e3779b9;
+  for(let i=0;i<s.length;i++){
+    const c=s.charCodeAt(i);
+    h1=Math.imul(h1^c,0x01000193)>>>0;
+    h2=Math.imul(h2^((c<<3)^i),0x85ebca6b)>>>0;
+  }
+  return h1.toString(16).padStart(8,'0')+h2.toString(16).padStart(8,'0')+'-'+s.length.toString(16);
+}
+const CD_REV_KEY='cd_idea_rev_v1';
+const CD_WRITE_LEASE_MS=30000;
+let cdBootLoaded=false, cdWriteLocked=false, cdKnownRev='';
+window.__memoStorageLocked=true;
+function cdReadRev(){try{return localStorage.getItem(CD_REV_KEY)||'';}catch(_){return '';}}
+function cdMakeRev(prefix='c:'){return prefix+Date.now()+'-'+Math.random().toString(36).slice(2,8);}
+function cdTryWriteRev(rev){try{localStorage.setItem(CD_REV_KEY,rev);return true;}catch(_){return false;}}
+function cdWriteRev(rev){cdTryWriteRev(rev);return rev;}
+function cdBumpRev(){return cdWriteRev(cdMakeRev('c:'));}
+function cdIsActiveWriteRev(r){
+  if(!r||!r.startsWith('w:'))return false;
+  const ts=Number(r.slice(2).split('-')[0]);
+  const age=Date.now()-ts;
+  return Number.isFinite(ts)&&age>=-5000&&age<CD_WRITE_LEASE_MS;
+}
+function cdHasRealLock(){return typeof navigator!=='undefined'&&!!navigator.locks&&typeof navigator.locks.request==='function';}
+window.addEventListener('storage',e=>{
+  if(e.key===CD_REV_KEY&&e.newValue&&cdKnownRev&&e.newValue!==cdKnownRev){
+    cdWriteLocked=true;window.__memoStorageLocked=true;
+    setSaveErrorBanner(true,new Error('다른 탭에서 변경됨 · 새로고침 필요'));
+    toast('⚠ 다른 탭에서 변경돼 덮어쓰기 방지를 위해 저장을 잠갔어. 새로고침해줘.');
+  }
+});
 // === [A단계] IndexedDB 저장 계층 ===
 function openIdb(){
   return new Promise((resolve,reject)=>{
@@ -988,23 +1032,46 @@ async function idbGetState(){
     tx.onerror=()=>{db.close();reject(tx.error||new Error('IndexedDB 트랜잭션 실패'))};
   });
 }
-async function idbPutState(s){
+async function idbPutState(s,expectedRev,opts){
+  const hasLegacyGuard=!!(opts&&Object.prototype.hasOwnProperty.call(opts,'expectedLegacyRaw'));
+  const legacyChanged=()=>hasLegacyGuard&&localStorage.getItem(STORE_KEY)!==opts.expectedLegacyRaw;
+  const changed=()=>(expectedRev&&cdReadRev()!==expectedRev)||legacyChanged();
+  const conflict=()=>new Error('다른 탭에서 데이터가 변경돼 저장을 중단했어. 새로고침해줘.');
+  if(changed())throw conflict();
   const db=await openIdb();
+  if(changed()){db.close();throw conflict();}
   // 구조화 복제(structured clone)로 바로 넣는다. JSON 왕복보다 훨씬 빠르다.
   // 복제 불가한 값이 섞여 있으면 DataCloneError가 나므로 그때만 JSON으로 정제한다.
   let rec={id:IDB_RECORD_ID,tabs:s.tabs||[],activeTabId:s.activeTabId||null,savedAt:new Date().toISOString()};
   return await new Promise((resolve,reject)=>{
     const tx=db.transaction(IDB_STORE,'readwrite');
     const st=tx.objectStore(IDB_STORE);
+    let abortedConflict=false;
+    if(changed()){
+      abortedConflict=true;
+      try{tx.abort();}catch(_){}
+      db.close();
+      reject(new Error('다른 탭에서 데이터가 변경돼 저장을 중단했어. 새로고침해줘.'));
+      return;
+    }
+    let req;
     try{
-      st.put(rec);
+      req=st.put(rec);
     }catch(e){
-      try{ st.put(JSON.parse(JSON.stringify(rec))); }
-      catch(e2){ db.close(); reject(e2); return; }
+      try{ const clean=JSON.parse(JSON.stringify(rec));if(changed())throw conflict();req=st.put(clean); }
+      catch(e2){ try{tx.abort();}catch(_){} db.close(); reject(e2); return; }
+    }
+    if(req){
+      req.onsuccess=()=>{
+        if(changed()){
+          abortedConflict=true;
+          try{tx.abort();}catch(_){}
+        }
+      };
     }
     tx.oncomplete=()=>{db.close();resolve(true)};
     tx.onerror=()=>{db.close();reject(tx.error||new Error('IndexedDB 저장 실패'))};
-    tx.onabort=()=>{db.close();reject(tx.error||new Error('IndexedDB 저장 중단됨'))};
+    tx.onabort=()=>{db.close();reject(abortedConflict?new Error('다른 탭에서 데이터가 변경돼 저장을 중단했어. 새로고침해줘.'):(tx.error||new Error('IndexedDB 저장 중단됨')))};
   });
 }
 
@@ -1062,32 +1129,106 @@ function setSaveErrorBanner(on,err){
 // 호출부 40여 곳을 그대로 두기 위해 save()의 동기 시그니처는 유지한다.
 // 실제 쓰기는 flushSave()가 디바운스로 처리한다.
 function save(){
+  if(!cdBootLoaded||cdWriteLocked)return;
   clearTimeout(saveTimer);
   saveTimer=setTimeout(()=>{flushSave();},SAVE_DEBOUNCE);
 }
-async function flushSave(){
-  clearTimeout(saveTimer); saveTimer=null;
-  // Gist 예상치 계산은 state 전체를 복제해서 무겁다. 타이핑마다 돌리지 않고 여기서 한 번만 돈다.
-  if(typeof updateGistEstimateBadge==='function'){
-    try{ updateGistEstimateBadge(); }catch(e){ console.warn('Gist 예상치 계산 실패:',e); }
+let cdFlushQueue=Promise.resolve();
+async function withCdWriteLock(fn){
+  if(typeof navigator!=='undefined'&&navigator.locks&&typeof navigator.locks.request==='function'){
+    return await navigator.locks.request('memo_cd_idea_write_lock',fn);
   }
-  try{
-    await idbPutState(state);
-    setSaveErrorBanner(false);
-    queueStorageBadge();
-    return true;
-  }catch(e){
-    console.error('저장 실패:',e);
-    setSaveErrorBanner(true,e);
-    queueStorageBadge();
-    const t=Date.now();
-    if(t-lastSaveToastAt>SAVE_TOAST_COOLDOWN){
-      lastSaveToastAt=t;
-      setTimeout(()=>toast('저장 실패: 변경사항이 저장되지 않았어'),0);
-    }
-    return false;
-  }
+  return await fn();
 }
+let cdLastSaveIdbCommitted=false;
+window.__cdLastSaveIdbCommitted=false;
+function flushSave(opts={}){
+  cdLastSaveIdbCommitted=false;window.__cdLastSaveIdbCommitted=false;
+  clearTimeout(saveTimer); saveTimer=null;
+  const run=()=>withCdWriteLock(async()=>{
+    cdLastSaveIdbCommitted=false;window.__cdLastSaveIdbCommitted=false;
+    const hasExpectedStartRev=Object.prototype.hasOwnProperty.call(opts||{},'expectedStartRev');
+    if(hasExpectedStartRev){
+      const curRev=cdReadRev();
+      if((cdIsActiveWriteRev(curRev)&&!cdHasRealLock())||curRev!==opts.expectedStartRev){
+        cdWriteLocked=true;window.__memoStorageLocked=true;
+        setSaveErrorBanner(true,new Error('복원 도중 다른 탭에서 데이터가 변경돼 덮어쓰기를 막았어. 새로고침해줘.'));
+        toast('⚠ 다른 탭 변경 감지 · 복원 중단');
+        return false;
+      }
+    }
+    if(!opts.force){
+      if(!cdBootLoaded||cdWriteLocked){
+        setSaveErrorBanner(true,new Error('초기 로드 전이거나 저장 잠금 상태야. 새로고침해줘.'));
+        return false;
+      }
+      const curRev=cdReadRev();
+      if((cdIsActiveWriteRev(curRev)&&!cdHasRealLock())||(curRev&&cdKnownRev&&curRev!==cdKnownRev)){
+        cdWriteLocked=true;window.__memoStorageLocked=true;
+        const err=new Error('다른 탭에서 데이터가 변경 중이거나 변경돼 덮어쓰기를 막았어. 새로고침해줘.');
+        setSaveErrorBanner(true,err);
+        toast('⚠ 다른 탭 변경 감지 · 저장 중단');
+        return false;
+      }
+    }
+    // Gist 예상치 계산은 경량 복사본으로 빠르게 수행한다.
+    if(typeof updateGistEstimateBadge==='function'){
+      try{ updateGistEstimateBadge(); }catch(e){ console.warn('Gist 예상치 계산 실패:',e); }
+    }
+    // 2단계 Seqlock: IDB 쓰기 전 w: 선점 → IDB 커밋 완료 후 별도 c: 확정 (쓰기 중 열린 탭의 구버전 덮어쓰기 차단)
+    const prevRev=cdReadRev()||cdKnownRev;
+    const claimedRev=cdMakeRev('w:');
+    try{localStorage.setItem(CD_REV_KEY,claimedRev);}catch(err){setSaveErrorBanner(true,err);return false;}
+    try{
+      await idbPutState(state,claimedRev);
+      if(cdReadRev()!==claimedRev){
+        cdLastSaveIdbCommitted=true;window.__cdLastSaveIdbCommitted=true;
+        cdWriteLocked=true;window.__memoStorageLocked=true;
+        setSaveErrorBanner(true,new Error('다른 탭의 저장을 감지해 리비전 확정을 중단했어. 새로고침해줘.'));
+        return false;
+      }
+      const finalRev=cdMakeRev('c:');
+      try{localStorage.setItem(CD_REV_KEY,finalRev);}catch(err){
+        cdLastSaveIdbCommitted=true;window.__cdLastSaveIdbCommitted=true;
+        cdWriteLocked=true;window.__memoStorageLocked=true;
+        if(cdReadRev()===claimedRev)cdTryWriteRev(claimedRev.slice(0,-1)+'!');
+        setSaveErrorBanner(true,new Error('데이터는 IndexedDB에 저장됐지만 리비전 확정에 실패해 저장을 잠갔어. 새로고침해줘.'));
+        return false;
+      }
+      if(cdReadRev()!==finalRev){
+        cdLastSaveIdbCommitted=true;window.__cdLastSaveIdbCommitted=true;
+        cdWriteLocked=true;window.__memoStorageLocked=true;
+        setSaveErrorBanner(true,new Error('다른 탭의 저장을 감지해 저장을 잠갔어. 새로고침해줘.'));
+        return false;
+      }
+      cdKnownRev=finalRev;
+      try{localStorage.setItem(STORE_KEY+'.idbActive','1');}catch(_){}
+      if(opts.force){try{localStorage.removeItem(STORE_KEY+'.conflict');}catch(_){}cdWriteLocked=false;if(cdBootLoaded)window.__memoStorageLocked=false;}
+      setSaveErrorBanner(false);
+      queueStorageBadge();
+      return true;
+    }catch(e){
+      if(cdReadRev()===claimedRev){
+        try{if(prevRev)localStorage.setItem(CD_REV_KEY,prevRev);else localStorage.removeItem(CD_REV_KEY);}catch(_){}
+      }else if(!opts.force){
+        cdWriteLocked=true;window.__memoStorageLocked=true;
+      }
+      console.error('저장 실패:',e);
+      setSaveErrorBanner(true,e);
+      queueStorageBadge();
+      const t=Date.now();
+      if(t-lastSaveToastAt>SAVE_TOAST_COOLDOWN){
+        lastSaveToastAt=t;
+        setTimeout(()=>toast('저장 실패: 변경사항이 저장되지 않았어'),0);
+      }
+      return false;
+    }
+  });
+  cdFlushQueue=cdFlushQueue.catch(()=>{}).then(run);
+  return cdFlushQueue;
+}
+window.addEventListener('pagehide',()=>{if(saveTimer&&cdBootLoaded&&!cdWriteLocked)flushSave();});
+document.addEventListener('visibilitychange',()=>{if(document.hidden&&saveTimer&&cdBootLoaded&&!cdWriteLocked)flushSave();});
 
 // === 히스토리 (undo/redo) ===
 const HIST_MAX=50;
@@ -1140,7 +1281,11 @@ function undo(){
   redoStack.push(snapshot());
   const prev=undoStack.pop();
   suppressHistory=true;
-  try{ state=JSON.parse(prev); save(); renderAll(); toast('되돌리기'); }
+  try{
+    state=JSON.parse(prev);
+    if(!state.tabs?.some(t=>t.id===state.activeTabId)&&state.tabs?.[0]) state.activeTabId=state.tabs[0].id;
+    exitSelectMode(); pullTabPrefs(); save(); renderAll(); toast('되돌리기');
+  }
   finally{ suppressHistory=false; }
   if(typeof updateUndoRedoBtns==='function')updateUndoRedoBtns();
 }
@@ -1151,7 +1296,11 @@ function redo(){
   if(undoStack.length>HIST_MAX)undoStack.shift();
   const next=redoStack.pop();
   suppressHistory=true;
-  try{ state=JSON.parse(next); save(); renderAll(); toast('다시 실행'); }
+  try{
+    state=JSON.parse(next);
+    if(!state.tabs?.some(t=>t.id===state.activeTabId)&&state.tabs?.[0]) state.activeTabId=state.tabs[0].id;
+    exitSelectMode(); pullTabPrefs(); save(); renderAll(); toast('다시 실행');
+  }
   finally{ suppressHistory=false; }
   if(typeof updateUndoRedoBtns==='function')updateUndoRedoBtns();
 }
@@ -1160,27 +1309,28 @@ function redo(){
 let lastActiveCardId=null;
 
 window.addEventListener('keydown',e=>{
+  if(document.querySelector('#confirm-overlay.open, #gist-overlay.open, #memo-viewer.open, #lightbox.open, #slot-picker-overlay, #drive-sync-overlay.open'))return;
   const isMac=navigator.platform.toLowerCase().includes('mac');
   const mod=isMac?e.metaKey:e.ctrlKey;
+  const ae=document.activeElement;
+  const isInput=ae && (ae.tagName==='INPUT'||ae.tagName==='TEXTAREA'||ae.tagName==='SELECT'||ae.isContentEditable);
 
   // Delete/Backspace로 카드 삭제 (입력 포커스 중일 때는 무시)
   if((e.key==='Delete'||e.key==='Backspace') && !mod){
-    const ae=document.activeElement;
-    const isInput=ae && (ae.tagName==='INPUT'||ae.tagName==='TEXTAREA'||ae.isContentEditable);
     if(isInput)return;
     if(selectMode)return;
     if(!lastActiveCardId)return;
     const tab=activeTab();
     const data=tab.cards.find(c=>c.id===lastActiveCardId);
     if(!data)return;
-    const cardEl=document.querySelector(`.idea-card[data-id="${lastActiveCardId}"]`);
+    const cardEl=[...document.querySelectorAll('.idea-card')].find(c=>c.dataset.id===lastActiveCardId);
     e.preventDefault();
     deleteCard(data,tab,cardEl);
     lastActiveCardId=null;
     return;
   }
 
-  if(!mod)return;
+  if(!mod||isInput)return;
   if(e.key==='z'||e.key==='Z'){
     if(e.shiftKey){ e.preventDefault(); redo(); }
     else { e.preventDefault(); undo(); }
@@ -1213,44 +1363,226 @@ function newDefaultState(){
   return s;
 }
 // [A단계] 우선순위: IndexedDB → (없으면) localStorage 이전 → (없으면) 신규
+function cdUniqueId(id,seen){
+  if(!id||seen.has(id)){
+    id=uid();
+    if(seen.has(id))id+='_'+seen.size;
+    while(seen.has(id))id+='_';
+  }
+  seen.add(id);
+  return id;
+}
+function isValidCdCardInput(c){
+  const obj=x=>!!x&&typeof x==='object'&&!Array.isArray(x),str=x=>typeof x==='string';
+  return obj(c)&&(Array.isArray(c.images)||['id','title','memo','prompt'].some(k=>str(c[k])))&&
+    ['id','title','memo','prompt','stage'].every(k=>c[k]===undefined||str(c[k]))&&
+    (c.tags===undefined||(Array.isArray(c.tags)&&c.tags.every(str)))&&
+    (c.images===undefined||(Array.isArray(c.images)&&c.images.every(im=>str(im)||obj(im))))&&
+    ['promptOpen','fav'].every(k=>c[k]===undefined||typeof c[k]==='boolean')&&
+    ['x','y'].every(k=>c[k]===undefined||Number.isFinite(c[k]));
+}
+function cdLocalState(rec){
+  const ids=new Set();
+  for(const t of rec.tabs){
+    t.id=cdUniqueId(t.id,ids);
+    const cards=new Set();
+    for(const c of t.cards)c.id=cdUniqueId(c.id,cards);
+  }
+  return {tabs:rec.tabs,activeTabId:ids.has(rec.activeTabId)?rec.activeTabId:rec.tabs[0].id};
+}
 async function load(){
+  let idbError=null;
+  let loadedRevBefore='', loadedRevAfter='', migConflict=false, migrated=false, revWriteFailed=false;
   try{
-    const rec=await idbGetState();
-    if(rec && Array.isArray(rec.tabs) && rec.tabs.length){
-      state={tabs:rec.tabs, activeTabId:rec.activeTabId||rec.tabs[0].id};
-      if(!state.tabs.some(t=>t.id===state.activeTabId)) state.activeTabId=state.tabs[0].id;
+    const readRes=await withCdWriteLock(async()=>{
+      const hasLock=cdHasRealLock();
+      let rec=null, rb='', ra='', rFail=false;
+      for(let attempt=0;attempt<5;attempt++){
+        rb=cdReadRev();
+        if(rb.startsWith('w:')&&rb.endsWith('!')){rFail=true;}
+        else if(rb.startsWith('w:')&&(hasLock||!cdIsActiveWriteRev(rb))){
+          const healed=cdMakeRev('c:');
+          if(cdTryWriteRev(healed)){rb=healed;}
+          else{rFail=true;}
+        }
+        rec=await idbGetState();
+        ra=cdReadRev();
+        if(!rFail&&!cdIsActiveWriteRev(rb)&&ra===rb)break;
+        if(attempt<4)await new Promise(r=>setTimeout(r,35));
+      }
+      const isDenseArr=a=>{if(!Array.isArray(a))return false;for(let i=0;i<a.length;i++)if(!Object.prototype.hasOwnProperty.call(a,i))return false;return true;};
+      const isValidCdStateRec=o=>{
+        if(!o||typeof o!=='object'||Array.isArray(o))return false;
+        if(o.activeTabId!=null&&typeof o.activeTabId!=='string')return false;
+        if(!isDenseArr(o.tabs))return false;
+        for(const t of o.tabs){
+          if(!t||typeof t!=='object'||Array.isArray(t)||['id','name','color'].some(k=>t[k]!==undefined&&typeof t[k]!=='string')||!isDenseArr(t.cards)||!t.cards.every(isValidCdCardInput))return false;
+        }
+        return true;
+      };
+      const recExists=rec!==undefined&&rec!==null;
+      if(recExists&&(!isValidCdStateRec(rec)||!rec.tabs.length))return {rec:null,rb,ra:'corrupt',migrated:false,migConflict:true,revWriteFailed:true};
+      const hasRec=recExists;
+      let legacyConflict=false;
+      try{legacyConflict=!!localStorage.getItem(STORE_KEY+'.conflict');}catch(_){legacyConflict=true;}
+      if(legacyConflict)return {rec,rb,ra:'conflict',migrated:false,migConflict:true,revWriteFailed:true};
+      const revUnstable=rFail||cdIsActiveWriteRev(rb)||ra!==rb;
+      // 빈 DB 검사 + 구형 localStorage 자동 이전을 동일 락·Seqlock 안에서 원자적으로 수행한다.
+      if(hasRec){try{localStorage.setItem(STORE_KEY+'.idbActive','1');}catch(_){}}
+      if(!hasRec&&!revUnstable){
+        if(Boolean(rb)||localStorage.getItem(MIGRATED_KEY)||localStorage.getItem(STORE_KEY+'.idbActive'))return {rec,rb,ra,migrated:false,migConflict:false,revWriteFailed:rFail};
+        const corrupt=()=>({rec:null,rb,ra:'corrupt',migrated:false,migConflict:true,revWriteFailed:true});
+        let d;
+        try{d=localStorage.getItem(STORE_KEY);}catch(_){return corrupt();}
+        if(d!==null){
+          let parsed;
+          try{parsed=JSON.parse(d);}catch(_){return corrupt();}
+          if(!isValidCdStateRec(parsed))return corrupt();
+          const legacyChanged=()=>localStorage.getItem(STORE_KEY)!==d;
+          if(parsed.tabs.length){
+            const migState=cdLocalState(parsed);
+            const curRev=cdReadRev();
+            if((cdIsActiveWriteRev(curRev)&&!hasLock)||curRev!==rb){
+              return {rec:null,rb:curRev,ra:'conflict',migrated:false,migConflict:true,revWriteFailed:false};
+            }
+            if(legacyChanged())return {rec:null,rb:curRev,ra:'conflict',migrated:false,migConflict:true,revWriteFailed:true};
+            const claimedRev=cdMakeRev('w:');
+            try{localStorage.setItem(CD_REV_KEY,claimedRev);}catch(_){
+              return {rec:null,rb:curRev,ra:'conflict',migrated:false,migConflict:true,revWriteFailed:true};
+            }
+            let migCommitted=false;
+            try{
+              const recheck=await idbGetState();
+              if((recheck!==undefined&&recheck!==null)||cdReadRev()!==claimedRev||legacyChanged()){
+                throw new Error('다른 탭에서 이미 데이터가 저장돼 자동 이전을 중단했어.');
+              }
+              await idbPutState(migState,claimedRev,{expectedLegacyRaw:d});
+              migCommitted=true;
+              const failLegacy=()=>{
+                if(migCommitted)try{localStorage.setItem(STORE_KEY+'.conflict','1');}catch(_){}
+                throw new Error('이전 도중 구버전 데이터가 변경돼 자동 이전을 중단했어. 새로고침해줘.');
+              };
+              if(legacyChanged()){
+                if(cdReadRev()===claimedRev)try{
+                  const rbDb=await openIdb();
+                  try{
+                    await new Promise((resolve,reject)=>{
+                      const tx=rbDb.transaction(IDB_STORE,'readwrite'),st=tx.objectStore(IDB_STORE);
+                      let lost=false;
+                      const guard=()=>{
+                        if(cdReadRev()===claimedRev)return true;
+                        lost=true;try{tx.abort();}catch(_){}return false;
+                      };
+                      tx.onabort=tx.onerror=()=>reject(tx.error);
+                      tx.oncomplete=()=>lost?reject():resolve();
+                      if(guard())st.delete(IDB_RECORD_ID).onsuccess=guard;
+                    });
+                    if(cdReadRev()===claimedRev)migCommitted=false;
+                  }finally{rbDb.close();}
+                }catch(_){}
+                failLegacy();
+              }
+              const finalRev=cdMakeRev('c:');
+              const check=expected=>{
+                const lost=cdReadRev()!==expected;
+                if(legacyChanged()){
+                  if(expected===finalRev&&cdReadRev()===finalRev)cdTryWriteRev('w:'+(Date.now()+1)+'-mig!');
+                  failLegacy();
+                }
+                if(lost)throw new Error('다른 탭의 저장을 감지해 자동 이전을 중단했어. 새로고침해줘.');
+              };
+              check(claimedRev);
+              localStorage.setItem(CD_REV_KEY,finalRev);
+              check(finalRev);
+              try{localStorage.removeItem(STORE_KEY+'.conflict');}catch(_){}
+              localStorage.setItem(MIGRATED_KEY,new Date().toISOString());
+              check(finalRev);
+              localStorage.removeItem(STORE_KEY);
+              return {rec:migState,rb:finalRev,ra:finalRev,migrated:true,migConflict:false,revWriteFailed:false};
+            }catch(me){
+              if(migCommitted){
+                if(cdReadRev()===claimedRev)cdTryWriteRev(claimedRev.slice(0,-1)+'!');
+              }else if(cdReadRev()===claimedRev){
+                try{if(rb)localStorage.setItem(CD_REV_KEY,rb);else localStorage.removeItem(CD_REV_KEY);}catch(_){}
+              }
+              console.warn('localStorage 이전 중단:',me);
+              return {rec:null,rb:cdReadRev(),ra:'conflict',migrated:false,migConflict:true,revWriteFailed:true};
+            }
+          }
+        }
+      }
+      return {rec,rb,ra,migrated:false,migConflict:false,revWriteFailed:rFail};
+    });
+    const rec=readRes.rec;
+    loadedRevBefore=readRes.rb; loadedRevAfter=readRes.ra;
+    migrated=readRes.migrated; migConflict=readRes.migConflict; revWriteFailed=readRes.revWriteFailed;
+    if(migrated&&rec){
+      state=rec;
+      cdKnownRev=loadedRevBefore;
+      cdBootLoaded=true;cdWriteLocked=false;window.__memoStorageLocked=false;
+      setTimeout(()=>toast('기존 데이터를 IndexedDB로 옮겼어'),400);
       return;
     }
-  }catch(e){ console.warn('IndexedDB 로드 실패:',e); }
-
-  // 기존 localStorage 데이터 1회 이전.
-  // 순서가 중요하다: IDB 쓰기 성공을 확인한 뒤에만 원본 키를 지운다.
-  try{
-    const d=localStorage.getItem(STORE_KEY);
-    if(d){
-      const parsed=JSON.parse(d);
-      if(parsed && Array.isArray(parsed.tabs) && parsed.tabs.length){
-        state=parsed;
-        if(!state.activeTabId || !state.tabs.some(t=>t.id===state.activeTabId)) state.activeTabId=state.tabs[0].id;
-        await idbPutState(state);                                   // ① 먼저 쓰고
-        localStorage.setItem(MIGRATED_KEY,new Date().toISOString()); // ② 흔적 남기고
-        localStorage.removeItem(STORE_KEY);                          // ③ 그 다음에 지운다
-        setTimeout(()=>toast('기존 데이터를 IndexedDB로 옮겼어'),400);
-        return;
+    let revUnstable=migConflict||revWriteFailed||cdIsActiveWriteRev(loadedRevBefore)||loadedRevAfter!==loadedRevBefore;
+    if(rec && Array.isArray(rec.tabs) && rec.tabs.length){
+      state=cdLocalState(rec);
+      let nextRev=loadedRevBefore;
+      if(!revUnstable&&!nextRev){
+        const initRev=cdMakeRev('c:');
+        if(cdTryWriteRev(initRev))nextRev=initRev;
+        else revUnstable=true;
       }
+      cdKnownRev=!revUnstable?nextRev:(loadedRevBefore||'w:stale');
+      cdBootLoaded=true;cdWriteLocked=revUnstable;window.__memoStorageLocked=revUnstable;
+      if(revUnstable)setSaveErrorBanner(true,new Error('저장소 리비전을 확정하지 못했거나 다른 탭에서 저장 중이라 보호를 위해 저장을 잠갔어. 잠시 후 새로고침해줘.'));
+      return;
     }
   }catch(e){
-    console.warn('localStorage 이전 실패:',e);
-    // 이전에 실패하면 원본 키는 절대 건드리지 않는다. 다음 실행에서 다시 시도한다.
-    if(state && Array.isArray(state.tabs) && state.tabs.length) return;
+    idbError=e;
+    console.warn('IndexedDB 로드 실패:',e);
+  }
+
+  if(idbError){
+    state=newDefaultState();
+    cdBootLoaded=true;cdWriteLocked=true;window.__memoStorageLocked=true;
+    setSaveErrorBanner(true,idbError);
+    setTimeout(()=>showAlert('IndexedDB를 읽지 못해 기존 데이터를 보호하려고 저장·동기화를 잠갔어.\n앱을 다시 열어 확인해줘.\n\n'+(idbError.message||idbError)),0);
+    return;
+  }
+
+  if(migConflict||revWriteFailed||cdIsActiveWriteRev(loadedRevBefore)||loadedRevAfter!==loadedRevBefore){
+    state=newDefaultState();
+    cdKnownRev=loadedRevBefore||'w:stale';
+    cdBootLoaded=true;cdWriteLocked=true;window.__memoStorageLocked=true;
+    setSaveErrorBanner(true,new Error('저장소 리비전을 확정하지 못했거나 다른 탭에서 저장 중이라 자동 이전·저장을 잠갔어. 잠시 후 새로고침해줘.'));
+    return;
   }
 
   state=newDefaultState();
+  let initKnownRev=loadedRevBefore;
+  if(!initKnownRev){
+    const r=cdMakeRev('c:');
+    if(cdTryWriteRev(r))initKnownRev=r;
+    else{
+      cdKnownRev='w:stale';cdBootLoaded=true;cdWriteLocked=true;window.__memoStorageLocked=true;
+      setSaveErrorBanner(true,new Error('저장소 리비전을 기록하지 못해 보호를 위해 저장을 잠갔어.'));
+      return;
+    }
+  }
+  cdKnownRev=initKnownRev;
+  cdBootLoaded=true;cdWriteLocked=false;window.__memoStorageLocked=false;
 }
 function activeTab(){return state.tabs.find(t=>t.id===state.activeTabId)||state.tabs[0];}
 
+function syncFilterUI(){
+  document.querySelectorAll('.filter-chip').forEach(c=>{
+    c.classList.toggle('active', c.dataset.stage===activeFilter);
+  });
+  renderActiveTagFilters();
+}
 function renderAll(){
   if(typeof updateGistEstimateBadge==='function')updateGistEstimateBadge();
+  syncFilterUI();
   renderTabs();
   renderBoardWrap();
   updateViewToggle();
@@ -1393,6 +1725,7 @@ function updateViewToggle(){
 }
 
 function switchTab(id){
+  if(selectMode)exitSelectMode();
   state.activeTabId=id;
   openSortedId=null;
   pullTabPrefs();
@@ -1401,11 +1734,12 @@ function switchTab(id){
 
 function addTab(){
   pushHistory();
+  if(selectMode)exitSelectMode();
   const color=TAB_COLORS[state.tabs.length % TAB_COLORS.length];
   const tab={id:uid(),name:'새 탭',color,cards:[]};
   state.tabs.push(tab);
   state.activeTabId=tab.id;
-  viewMode='free';save();renderAll();
+  pullTabPrefs();save();renderAll();
   setTimeout(()=>{
     const inp=document.querySelector('.tab-item.active .tab-name-input');
     if(inp){inp.select();inp.focus();}
@@ -1416,9 +1750,11 @@ async function deleteTab(id){
   if(state.tabs.length<=1)return;
   if(!await showConfirm('이 탭을 삭제할까? 카드도 전부 사라져.',{danger:true}))return;
   pushHistory();
-  state.tabs=state.tabs.filter(t=>t.id!==id);
+  if(selectMode)exitSelectMode();
+  const idx=state.tabs.findIndex(t=>t.id===id);
+  if(idx>=0)state.tabs.splice(idx,1);
   if(state.activeTabId===id)state.activeTabId=state.tabs[0].id;
-  viewMode='free';save();renderAll();
+  pullTabPrefs();save();renderAll();
 }
 
 function checkEmpty(tab){
@@ -1551,6 +1887,7 @@ function makeCard(data,tab){
   function applyMemoHeight(focused){
     memo.style.height='auto';
     const full=memo.scrollHeight;
+    if(full===0&&memo.value){return;}
     const longEnough=full>MEMO_CLAMP+12;
     if(longEnough && !data.memoExpanded && !focused){
       memo.style.height=MEMO_CLAMP+'px';
@@ -1564,6 +1901,7 @@ function makeCard(data,tab){
       ? '<i class="ti ti-chevron-up"></i> 접기'
       : '<i class="ti ti-chevron-down"></i> 더보기';
   }
+  el._applyMemoHeight=applyMemoHeight;
   memo.addEventListener('input',()=>{data.memo=memo.value;applyMemoHeight(true);save();scheduleMasonry();});
 
   // 우클릭은 편집 의도가 아니므로, textarea가 포커스를 먹어도 메모 미리보기를 펼치지 않음
@@ -1606,21 +1944,23 @@ function makeCard(data,tab){
   });
   if(data.memo)setTimeout(()=>applyMemoHeight(false),0);
 
+  if(!Array.isArray(data.tags))data.tags=[];
   [ti,memo,tagInp,ptoggle,pta,pcopy,sel,memoViewBtn].forEach(e2=>e2.addEventListener('mousedown',e=>e.stopPropagation()));
   tagInp.addEventListener('keydown',e=>{
     if(e.key==='Enter'&&tagInp.value.trim()){
-      e.preventDefault();pushHistory();data.tags.push(tagInp.value.trim());tagInp.value='';
+      e.preventDefault();pushHistory();if(!Array.isArray(data.tags))data.tags=[];data.tags.push(tagInp.value.trim());tagInp.value='';
       renderTagsEl(tagCont,data,tab);save();
     }
   });
   ptoggle.addEventListener('click',()=>{data.promptOpen=!data.promptOpen;pbox.classList.toggle('open',data.promptOpen);save();scheduleMasonry();});
   bindTextEditHistory(pta);
   pta.addEventListener('input',()=>{data.prompt=pta.value;save();});
-  pcopy.addEventListener('click',()=>{
-    navigator.clipboard.writeText(data.prompt).then(()=>{
+  pcopy.addEventListener('click',async()=>{
+    const ok=await copyTextSafe(data.prompt||'');
+    if(ok){
       pcopy.innerHTML='<i class="ti ti-check"></i> 복사됨!';
       setTimeout(()=>{pcopy.innerHTML='<i class="ti ti-copy"></i> 복사';},1500);
-    });
+    }else toast('복사 실패');
   });
 
   // 이미지 섹션
@@ -1658,7 +1998,8 @@ function makeCard(data,tab){
         imgGallery.appendChild(div);
         return;
       }
-      div.innerHTML=`<img loading="lazy" src="${esc(src)}" alt=""><button class="img-del" title="삭제"><i class="ti ti-x"></i></button>`;
+      const safeUrl=safeImgSrc(src);
+      div.innerHTML=`<img loading="lazy" src="${esc(safeUrl)}" alt=""><button class="img-del" title="삭제"><i class="ti ti-x"></i></button>`;
       const im=div.querySelector('img');
       im.addEventListener('error',()=>{
         im.remove();
@@ -1755,15 +2096,7 @@ function makeCard(data,tab){
 
   sel.addEventListener('change',()=>{pushHistory();data.stage=sel.value;dot.style.background=STAGE_COLORS[data.stage]||SC;save();applyFilter();});
   delbtn.addEventListener('mousedown',e=>e.stopPropagation());
-  delbtn.addEventListener('click',async()=>{
-    if(!await showConfirm('이 카드를 삭제할까?',{danger:true}))return;
-    pushHistory();
-    tab.cards=tab.cards.filter(c=>c.id!==data.id);
-    el.remove();
-    save();
-    checkEmpty(tab);
-    if(viewMode==='grid')scheduleMasonry();
-  });
+  delbtn.addEventListener('click',()=>deleteCard(data,tab,el));
   const handle=el.querySelector('.card-handle');
   const moveLeft=el.querySelector('.move-left');
   const moveRight=el.querySelector('.move-right');
@@ -1791,11 +2124,8 @@ function makeCard(data,tab){
     if(movedEl&&targetEl){
       if(dir>0) targetEl.after(movedEl); else targetEl.before(movedEl);
     }
-    boardEl.querySelectorAll('.idea-card').forEach(c=>{
-      const d=tab.cards.find(x=>x.id===c.dataset.id);
-      if(d) c.querySelector('.move-left') && (c.querySelector('.move-left').disabled=(tab.cards.indexOf(d)<=0));
-      if(d) c.querySelector('.move-right') && (c.querySelector('.move-right').disabled=(tab.cards.indexOf(d)>=tab.cards.length-1));
-    });
+    syncCardOrder(tab);
+    if(viewMode==='grid')scheduleMasonry();
   }
 
   if(moveLeft){
@@ -1831,7 +2161,7 @@ function makeCard(data,tab){
         selectedIds.forEach(id=>{
           if(id===data.id)return;
           const d=tab.cards.find(c=>c.id===id);
-          const elx=boardEl&&boardEl.querySelector(`.idea-card[data-id="${id}"]`);
+          const elx=boardEl&&[...boardEl.querySelectorAll('.idea-card')].find(c=>c.dataset.id===id);
           if(d&&elx){
             multi.push({data:d,el:elx,baseX:d.x||0,baseY:d.y||0});
           }
@@ -1841,6 +2171,7 @@ function makeCard(data,tab){
     }
   }
   handle.addEventListener('mousedown',e=>{
+    if(e.button!==0)return;
     if(e.target.closest('.move-btn'))return;
     startDrag(e.clientX,e.clientY);e.preventDefault();
   });
@@ -1889,10 +2220,14 @@ function matchesFilters(d){
 function applyFilter(){
   if(viewMode==='list'){renderSortedList();return;}
   const tab=activeTab();
-  document.querySelectorAll('#board-'+tab.id+' .idea-card').forEach(el=>{
+  const boardEl=document.getElementById('board-'+tab.id);
+  if(!boardEl)return;
+  boardEl.querySelectorAll('.idea-card').forEach(el=>{
     const d=tab.cards.find(c=>c.id===el.dataset.id);
     if(!d)return;
-    el.style.display=matchesFilters(d)?'block':'none';
+    const show=matchesFilters(d);
+    el.style.display=show?'block':'none';
+    if(show&&el._applyMemoHeight)el._applyMemoHeight(false);
   });
   if(viewMode==='grid') layoutMasonry();
 }
@@ -1961,7 +2296,7 @@ function renderSortedList(){
     row.className='sorted-row';row.dataset.id=data.id;
     row.innerHTML=`<div class="row-dot" style="background:${STAGE_COLORS[data.stage]||SC}"></div>
       <div class="row-title">${esc(data.title)||'(제목 없음)'}</div>
-      <div class="row-stage">${data.stage}</div>
+      <div class="row-stage">${esc(data.stage||'')}</div>
       <i class="ti ti-chevron-down row-chev ${openSortedId===data.id?'open':''}"></i>`;
     const detail=document.createElement('div');
     detail.className='sorted-detail'+(openSortedId===data.id?' open':'');
@@ -1974,12 +2309,13 @@ function renderSortedList(){
     if(!dh)dh='<div style="font-size:12px;color:var(--text3);">내용 없음</div>';
     detail.innerHTML=dh;
     const cp=detail.querySelector('.sd-copy');
-    if(cp)cp.addEventListener('click',e=>{
+    if(cp)cp.addEventListener('click',async e=>{
       e.stopPropagation();
-      navigator.clipboard.writeText(data.prompt).then(()=>{
+      const ok=await copyTextSafe(data.prompt||'');
+      if(ok){
         cp.innerHTML='<i class="ti ti-check"></i> 복사됨!';
         setTimeout(()=>{cp.innerHTML='<i class="ti ti-copy"></i> 복사';},1500);
-      });
+      }else toast('복사 실패');
     });
     row.addEventListener('click',()=>{
       const chev=row.querySelector('.row-chev');
@@ -2324,8 +2660,9 @@ function boardMenuItems(tab,x,y){
 function syncCardOrder(tab){
   const boardEl=document.getElementById('board-'+tab.id);
   if(!boardEl)return;
+  const byId=new Map([...boardEl.querySelectorAll('.idea-card')].map(el=>[el.dataset.id,el]));
   tab.cards.forEach((d,i)=>{
-    const el=boardEl.querySelector(`.idea-card[data-id="${d.id}"]`);
+    const el=byId.get(d.id);
     if(!el)return;
     // 그리드/리스트에서는 작은 order가 맨 앞 칸으로 간다.
     // 자유 배치에서는 큰 z-index가 화면 위로 올라온다.
@@ -2352,7 +2689,7 @@ function rerenderCards(tab,focusId=null){
     requestAnimationFrame(()=>{
       layoutMasonry();
       if(focusId){
-        const target=boardEl.querySelector(`.idea-card[data-id="${focusId}"]`);
+        const target=[...boardEl.querySelectorAll('.idea-card')].find(c=>c.dataset.id===focusId);
         if(target) target.scrollIntoView({behavior:'smooth',block:'nearest'});
       }
     });
@@ -2372,7 +2709,7 @@ function duplicateCard(data,tab){
   save();
   const boardEl=document.getElementById('board-'+tab.id);
   const newEl=makeCard(copy,tab);
-  const origEl=boardEl.querySelector(`.idea-card[data-id="${data.id}"]`);
+  const origEl=[...boardEl.querySelectorAll('.idea-card')].find(c=>c.dataset.id===data.id);
   if(origEl) origEl.after(newEl); else boardEl.appendChild(newEl);
   syncCardOrder(tab);
   applyFilter();
@@ -2380,14 +2717,14 @@ function duplicateCard(data,tab){
   if(viewMode==='list')renderSortedList();
 }
 
-function copyCardText(data){
+async function copyCardText(data){
   const lines=[];
   if(data.title) lines.push('# '+data.title);
   if(data.memo) lines.push(data.memo);
   if(data.tags&&data.tags.length) lines.push('태그: '+data.tags.join(', '));
   if(data.prompt) lines.push('\n[프롬프트]\n'+data.prompt);
-  lines.push('단계: '+data.stage);
-  navigator.clipboard.writeText(lines.join('\n')).then(()=>toast('복사됨'));
+  lines.push('단계: '+(data.stage||''));
+  toast((await copyTextSafe(lines.join('\n')))?'복사됨':'복사 실패');
 }
 
 function moveCardToEdge(data,tab,where){
@@ -2423,10 +2760,13 @@ function setCardStage(data,stage,cardEl){
 async function deleteCard(data,tab,cardEl){
   if(!await showConfirm('이 카드를 삭제할까?',{danger:true}))return;
   pushHistory();
-  tab.cards=tab.cards.filter(c=>c.id!==data.id);
+  let idx=tab.cards.indexOf(data);
+  if(idx<0)idx=tab.cards.findIndex(c=>c.id===data.id);
+  if(idx>=0)tab.cards.splice(idx,1);
   if(cardEl)cardEl.remove();
-  save(); checkEmpty(tab);
+  save(); checkEmpty(tab); syncCardOrder(tab);
   if(viewMode==='grid')scheduleMasonry();
+  if(viewMode==='list')renderSortedList();
 }
 
 function addCardAt(tab,x,y){
@@ -2438,8 +2778,9 @@ function addCardAt(tab,x,y){
   tab.cards.push(data);
   const card=makeCard(data,tab);
   boardEl.appendChild(card);
-  save(); checkEmpty(tab);
+  save(); checkEmpty(tab); syncCardOrder(tab); applyFilter();
   if(viewMode==='grid')scheduleMasonry();
+  if(viewMode==='list')renderSortedList();
   card.querySelector('.card-title-input').focus();
 }
 
@@ -2501,25 +2842,27 @@ function exportJSON(scope){
   const url=URL.createObjectURL(blob);
   const a=document.createElement('a');
   a.href=url; a.download=name; document.body.appendChild(a); a.click();
-  setTimeout(()=>{ URL.revokeObjectURL(url); a.remove(); },100);
+  setTimeout(()=>{ URL.revokeObjectURL(url); a.remove(); },30000);
 }
-function importJSON(){ document.getElementById('json-import-input').click(); }
+let cdImportClickRev=null;
+function importJSON(){cdImportClickRev=cdReadRev();document.getElementById('json-import-input').click();}
 
 // [A단계] 이미 쌓인 원본 base64 이미지를 일괄 재압축한다.
 // 되돌릴 수 없는 손실 압축이라 반드시 확인을 받고, 실행 전 상태를 undo 스택에 남긴다.
 let recompressRunning=false;
 async function recompressAllImages(){
   if(recompressRunning){ toast('이미 재압축 중이야'); return; }
+  if(!cdBootLoaded||cdWriteLocked){ toast('저장 잠금 상태라 재압축을 시작할 수 없어'); return; }
   const targets=[];
   (state.tabs||[]).forEach(tab=>(tab.cards||[]).forEach(card=>{
     if(!Array.isArray(card.images))return;
     card.images.forEach((src,i)=>{
-      if(typeof src==='string' && src.startsWith('data:image')) targets.push({card,i});
+      if(typeof src==='string' && src.startsWith('data:image')) targets.push({card,i,origSrc:src});
     });
   }));
   if(!targets.length){ await showAlert('재압축할 이미지가 없어. (외부 URL이나 동기화 마커뿐이야)'); return; }
 
-  const before=targets.reduce((s,t)=>s+t.card.images[t.i].length,0);
+  const before=targets.reduce((s,t)=>s+t.origSrc.length,0);
   const ok=await showConfirm(
     `이미지 ${targets.length}장을 ${IMG_MAX_PX}px / WebP ${IMG_QUALITY}로 다시 압축할까?\n`+
     `현재 이미지 데이터: 약 ${bytes(before)}\n\n`+
@@ -2533,10 +2876,12 @@ async function recompressAllImages(){
   let done=0, after=0;
   try{
     for(const t of targets){
-      const src=t.card.images[t.i];
-      const out=await recompressDataUrl(src);
-      t.card.images[t.i]=out;
-      after+=out.length;
+      if(!Array.isArray(t.card.images)||t.card.images[t.i]!==t.origSrc){ done++; continue; }
+      const out=await recompressDataUrl(t.origSrc);
+      if(Array.isArray(t.card.images)&&t.card.images[t.i]===t.origSrc){
+        t.card.images[t.i]=out;
+        after+=out.length;
+      }
       done++;
       if(done%5===0 || done===targets.length){
         toast(`재압축 중... ${done}/${targets.length}`);
@@ -2558,27 +2903,92 @@ async function recompressAllImages(){
     recompressRunning=false;
   }
 }
+function normalizeImportedCard(c){
+  const card=c&&typeof c==='object'&&!Array.isArray(c)?c:{};
+  return {
+    ...card,
+    id:typeof card.id==='string'&&card.id?card.id:uid(),
+    title:typeof card.title==='string'?card.title:'',
+    memo:typeof card.memo==='string'?card.memo:'',
+    tags:Array.isArray(card.tags)?card.tags.map(x=>String(x||'').trim()).filter(Boolean):[],
+    prompt:typeof card.prompt==='string'?card.prompt:'',
+    promptOpen:!!card.promptOpen,
+    stage:typeof card.stage==='string'&&card.stage?card.stage:'러프',
+    images:Array.isArray(card.images)?card.images:[]
+  };
+}
+function validateCdIdeaState(st){
+  if(!st||typeof st!=='object'||Array.isArray(st))return null;
+  if(!Array.isArray(st.tabs)||!st.tabs.length)return null;
+  const tabs=[];
+  const seenTabIds=new Set();
+  for(let i=0;i<st.tabs.length;i++){
+    const t=st.tabs[i];
+    if(!t||typeof t!=='object'||Array.isArray(t)||!Array.isArray(t.cards))return null;
+    if(['id','name','color'].some(k=>t[k]!==undefined&&typeof t[k]!=='string'))return null;
+    if(!t.cards.every(isValidCdCardInput))return null;
+    const tid=cdUniqueId(t.id,seenTabIds);
+    const seenCardIds=new Set();
+    const cards=t.cards.map(c=>{
+      const nc=normalizeImportedCard(c);
+      nc.id=cdUniqueId(nc.id,seenCardIds);
+      return nc;
+    });
+    tabs.push({...t,id:tid,name:typeof t.name==='string'&&t.name.trim()?t.name:'탭 '+(i+1),color:t.color||TAB_COLORS[i%TAB_COLORS.length],cards});
+  }
+  const activeTabId=tabs.some(t=>t.id===st.activeTabId)?st.activeTabId:tabs[0].id;
+  return {tabs,activeTabId};
+}
+document.getElementById('json-import-input').addEventListener('cancel',()=>{cdImportClickRev=null;});
 document.getElementById('json-import-input').addEventListener('change',e=>{
+  const clickRev=cdImportClickRev;cdImportClickRev=null;const startRev=typeof clickRev==='string'?clickRev:cdReadRev();
   const f=e.target.files[0]; if(!f)return;
   const reader=new FileReader();
   reader.onload=async()=>{
     try{
       const obj=JSON.parse(reader.result);
-      if(obj.scope==='tab'&&obj.tab){
-        if(!await showConfirm(`"${obj.tab.name}" 탭을 새로 추가할까?`))return;
+      if(!obj||typeof obj!=='object'||Array.isArray(obj)){ showAlert('지원하지 않는 JSON 형식이야.'); return; }
+      const prevState=state;
+      let isFullReplace=false;
+      if(obj.scope==='tab'&&obj.tab&&typeof obj.tab==='object'&&Array.isArray(obj.tab.cards)){
+        if(!cdBootLoaded||cdWriteLocked||window.__memoStorageLocked){
+          showAlert('다른 탭에서 데이터가 변경됐거나 저장 잠금 상태야. 기존 데이터를 보호하기 위해 단일 탭 추가를 중단했어. 새로고침 후 다시 추가해줘.');
+          return;
+        }
+        if(!obj.tab.cards.every(isValidCdCardInput)||['id','name','color'].some(k=>obj.tab[k]!==undefined&&typeof obj.tab[k]!=='string')){showAlert('탭/카드 형식 오류');return;}
+        if(!await showConfirm(`"${obj.tab.name||'새 탭'}" 탭을 새로 추가할까?`))return;
         pushHistory();
-        obj.tab.id=uid();
-        if(!obj.tab.color) obj.tab.color=TAB_COLORS[state.tabs.length%TAB_COLORS.length];
-        (obj.tab.cards||[]).forEach(c=>c.id=uid());
-        state.tabs.push(obj.tab);
-        state.activeTabId=obj.tab.id;
+        const newTab={
+          ...obj.tab,
+          id:uid(),
+          name:typeof obj.tab.name==='string'&&obj.tab.name.trim()?obj.tab.name:'불러온 탭',
+          color:obj.tab.color||TAB_COLORS[state.tabs.length%TAB_COLORS.length],
+          cards:obj.tab.cards.map(c=>({...normalizeImportedCard(c),id:uid()}))
+        };
+        state={tabs:[...state.tabs,newTab],activeTabId:newTab.id};
       } else if(obj.scope==='all'&&obj.state){
+        isFullReplace=true;
+        const valid=validateCdIdeaState(obj.state);
+        if(!valid){ showAlert('불러올 JSON의 탭/카드 형식이 올바르지 않아 중단했어.'); return; }
         if(!await showConfirm('전체 데이터를 덮어쓸까? 현재 데이터는 사라져.',{danger:true}))return;
         pushHistory();
-        state=obj.state;
-        if(!state.activeTabId&&state.tabs[0])state.activeTabId=state.tabs[0].id;
+        state=valid;
       } else { showAlert('지원하지 않는 JSON 형식이야.'); return; }
-      save(); renderAll();
+      const saved=isFullReplace?await flushSave({force:true,expectedStartRev:startRev}):await flushSave({expectedStartRev:startRev});
+      if(!saved){
+        if(cdLastSaveIdbCommitted){
+          if(selectMode)exitSelectMode();
+          pullTabPrefs();renderAll();
+          showAlert('데이터는 IndexedDB에 저장됐지만 리비전 기록에 실패해 저장을 잠갔어. 새로고침해줘.');
+          return;
+        }
+        state=prevState;
+        pullTabPrefs();renderAll();
+        showAlert('저장에 실패해 불러오기를 취소하고 기존 데이터를 유지했어.');
+        return;
+      }
+      if(selectMode)exitSelectMode();
+      pullTabPrefs(); renderAll();
       toast('불러왔어');
     } catch(err){ showAlert('JSON 파싱 실패: '+err.message); }
   };
@@ -2605,7 +3015,13 @@ function toast(msg){
   if(toastTimer)clearTimeout(toastTimer);
   toastTimer=setTimeout(()=>{ t.style.opacity='0'; },1500);
 }
-function showModal({message,danger,confirmText,cancelText,alert}){return new Promise(resolve=>{const ov=document.getElementById('confirm-overlay'),msgEl=document.getElementById('confirm-message'),okBtn=document.getElementById('confirm-ok'),cancelBtn=document.getElementById('confirm-cancel');msgEl.textContent=message;okBtn.textContent=confirmText||'확인';okBtn.className='cm-btn '+(danger?'cm-danger':'cm-accent');cancelBtn.textContent=cancelText||'취소';cancelBtn.style.display=alert?'none':'';ov.classList.add('open');okBtn.focus();function done(val){ov.classList.remove('open');okBtn.onclick=null;cancelBtn.onclick=null;ov.onclick=null;document.removeEventListener('keydown',onKey,true);resolve(val)}function onKey(e){if(e.key==='Enter'){e.preventDefault();e.stopPropagation();done(true)}else if(e.key==='Escape'){e.preventDefault();e.stopPropagation();done(alert?true:false)}}okBtn.onclick=()=>done(true);cancelBtn.onclick=()=>done(false);ov.onclick=e=>{if(e.target===ov)done(alert?true:false)};document.addEventListener('keydown',onKey,true)})}
+let cdModalQueue=Promise.resolve();
+function showModal(opts){
+  const job=cdModalQueue.catch(()=>{}).then(()=>runModal(opts));
+  cdModalQueue=job;
+  return job;
+}
+function runModal({message,danger,confirmText,cancelText,alert}){return new Promise(resolve=>{const ov=document.getElementById('confirm-overlay'),msgEl=document.getElementById('confirm-message'),okBtn=document.getElementById('confirm-ok'),cancelBtn=document.getElementById('confirm-cancel');msgEl.textContent=message;okBtn.textContent=confirmText||'확인';okBtn.className='cm-btn '+(danger?'cm-danger':'cm-accent');cancelBtn.textContent=cancelText||'취소';cancelBtn.style.display=alert?'none':'';ov.classList.add('open');okBtn.focus();let settled=false;function done(val){if(settled)return;settled=true;ov.classList.remove('open');okBtn.onclick=null;cancelBtn.onclick=null;ov.onclick=null;document.removeEventListener('keydown',onKey,true);resolve(val)}function onKey(e){if(e.key==='Enter'){e.preventDefault();e.stopImmediatePropagation();done(!alert&&document.activeElement===cancelBtn?false:true)}else if(e.key==='Escape'){e.preventDefault();e.stopImmediatePropagation();done(alert?true:false)}}okBtn.onclick=()=>done(true);cancelBtn.onclick=()=>done(false);ov.onclick=e=>{if(e.target===ov)done(alert?true:false)};document.addEventListener('keydown',onKey,true)})}
 function showConfirm(message,opts={}){return showModal({message,danger:opts.danger,confirmText:opts.confirmText,cancelText:opts.cancelText})}
 function showAlert(message,opts={}){return showModal({message,alert:true,confirmText:opts.confirmText||'확인'})}
 
@@ -2799,7 +3215,7 @@ function openLightbox(images,idx){
 function showLbImage(){
   const lbImg=document.getElementById('lb-img');
   const cur=lbImages[lbIdx];
-  lbImg.src=typeof cur==='string'?cur:(cur?.src||'');
+  lbImg.src=safeImgSrc(typeof cur==='string'?cur:(cur?.src||''));
 }
 function closeLightbox(){ document.getElementById('lightbox').classList.remove('open'); }
 function lbNext(){ if(lbImages.length<=1)return; lbIdx=(lbIdx+1)%lbImages.length; showLbImage(); }
@@ -2917,34 +3333,62 @@ const GIST_TOKEN_KEY='workshop_gist_token';
 const GIST_ID_KEY='workshop_gist_id';
 const GIST_FILE_NAME='cd_idea_data.json';
 
-// Gist 동기화용 경량화: base64(data:) 이미지만 마커로 치환. 외부 URL은 가벼우니 유지.
-// 이미지 풀본은 localStorage + Drive 백업 담당 (result_gallery의 stripStateForSync 패턴 이식).
+// Gist 동기화용 경량화: base64(data:) 이미지를 통째로 깊은 복사하지 않고 경량 필드만 새 객체로 조립한다.
 function stripStateForSync(s){
-  const cloned=JSON.parse(JSON.stringify(s));
-  (cloned.tabs||[]).forEach(tab=>{
-    (tab.cards||[]).forEach(card=>{
+  const tabs=(s&&Array.isArray(s.tabs)?s.tabs:[]).map(tab=>{
+    const cards=(tab&&Array.isArray(tab.cards)?tab.cards:[]).map(card=>{
+      const copy={...card};
+      if(Array.isArray(card.tags)) copy.tags=[...card.tags];
       if(Array.isArray(card.images)){
-        card.images=card.images.map(src=>
-          (typeof src==='string'&&src.startsWith('data:'))?IMG_STRIPPED_MARK:src
-        );
+        const sigs=[];
+        copy.images=card.images.map(src=>{
+          if(typeof src==='string'&&src.startsWith('data:')){sigs.push(cdImgSig(src));return IMG_STRIPPED_MARK;}
+          sigs.push('');
+          return src;
+        });
+        if(sigs.some(Boolean)) copy.imageSigs=sigs;
+        else delete copy.imageSigs;
       }
+      return copy;
     });
+    return {...tab,tagFilters:Array.isArray(tab.tagFilters)?[...tab.tagFilters]:tab.tagFilters,cards};
   });
-  return cloned;
+  return {tabs,activeTabId:s?.activeTabId||tabs[0]?.id||null};
 }
 
-// Gist 다운로드로 덮어쓰기 전, 마커 자리에 로컬(현재 state)의 동일 id 카드 base64를 순서대로 복원.
-// 로컬에도 없으면 마커 유지 → 갤러리에 "동기화됨" 자리표시로 렌더링.
+// Gist 다운로드로 덮어쓰기 전, 마커 자리에 로컬(현재 state)의 동일 id 카드 base64를 복원한다.
+// imageSigs가 있으면 내용 서명 일치로만 복원하고, 구형 백업은 동일 인덱스 일치로만 복원해 엉뚱한 이미지 연결을 막는다.
 function mergeStrippedImages(incoming){
   const localCards=new Map();
   (state.tabs||[]).forEach(t=>(t.cards||[]).forEach(c=>localCards.set(c.id,c)));
   (incoming.tabs||[]).forEach(t=>(t.cards||[]).forEach(c=>{
+    const sigs=Array.isArray(c.imageSigs)?c.imageSigs:null;
+    delete c.imageSigs;
     if(!Array.isArray(c.images)||!c.images.includes(IMG_STRIPPED_MARK))return;
     const local=localCards.get(c.id);
-    const localData=(local&&Array.isArray(local.images))
-      ?local.images.filter(s=>typeof s==='string'&&s.startsWith('data:')):[];
-    let k=0;
-    c.images=c.images.map(src=>src===IMG_STRIPPED_MARK?(k<localData.length?localData[k++]:src):src);
+    const localImgs=(local&&Array.isArray(local.images))?local.images:[];
+    if(sigs){
+      const bySig=new Map();
+      localImgs.forEach(src=>{
+        if(typeof src==='string'&&src.startsWith('data:')){
+          const sig=cdImgSig(src);
+          if(!bySig.has(sig))bySig.set(sig,[]);
+          bySig.get(sig).push(src);
+        }
+      });
+      c.images=c.images.map((src,idx)=>{
+        if(src!==IMG_STRIPPED_MARK)return src;
+        const want=sigs[idx];
+        const bucket=want?bySig.get(want):null;
+        return bucket&&bucket.length?bucket.shift():src;
+      });
+    }else{
+      c.images=c.images.map((src,idx)=>{
+        if(src!==IMG_STRIPPED_MARK)return src;
+        const cand=localImgs[idx];
+        return (typeof cand==='string'&&cand.startsWith('data:'))?cand:src;
+      });
+    }
   }));
   return incoming;
 }
@@ -2967,8 +3411,7 @@ let gistAutoSaveTimer=null;
 })();
 
 function openGistModal(){
-  const token=localStorage.getItem(GIST_TOKEN_KEY)||'';
-  const gistId=localStorage.getItem(GIST_ID_KEY)||'';
+  let token='',gistId='';try{token=localStorage.getItem(GIST_TOKEN_KEY)||'';gistId=localStorage.getItem(GIST_ID_KEY)||'';}catch(_){}
   document.getElementById('gist-token-input').value=token;
   document.getElementById('gist-id-input').value=gistId;
   setGistStatus('','');
@@ -2997,22 +3440,23 @@ function setSyncIndicator(state){
   if(!el)return;
   el.className='sync-indicator'+(state==='ok'?' synced':state==='err'?' error':'');
 }
-function copyGistId(){
+async function copyGistId(){
   const id=document.getElementById('gist-id-input').value.trim();
   if(!id){setGistStatus('Gist ID가 없어. 먼저 업로드해봐!','err');return;}
-  navigator.clipboard.writeText(id).then(
-    ()=>setGistStatus('Gist ID 복사됨! 다른 기기에서 붙여넣어봐.','ok'),
-    ()=>setGistStatus('복사 실패. 직접 선택해서 복사해줘.','err')
-  );
+  const ok=await copyTextSafe(id);
+  setGistStatus(ok?'Gist ID 복사됨! 다른 기기에서 붙여넣어봐.':'복사 실패. 직접 선택해서 복사해줘.',ok?'ok':'err');
 }
 
 
 async function readGistFileContent(file){
   if(!file) return '';
   if(file.raw_url && (!file.content || file.truncated)){
-    const res=await fetch(file.raw_url,{cache:'no-store'});
-    if(!res.ok) throw new Error('Gist raw 파일 읽기 실패: '+res.status);
-    return await res.text();
+    let res;
+    try{res=await fetch(file.raw_url,{cache:'no-store'});}
+    catch(e){const err=new Error('Gist raw 파일 네트워크 오류: '+(e&&e.message||e));err.isGistFetchError=true;throw err;}
+    if(!res.ok){const err=new Error('Gist raw 파일 읽기 실패: HTTP '+res.status);err.isGistFetchError=true;throw err;}
+    try{return await res.text();}
+    catch(e){const err=new Error('Gist raw 파일 본문 읽기 실패: '+(e&&e.message||e));err.isGistFetchError=true;throw err;}
   }
   return file.content||'';
 }
@@ -3022,46 +3466,94 @@ async function readGistSlotsFromData(data){
   const fc=await readGistFileContent(file);
   if(!fc) return null;
   const parsed=JSON.parse(fc);
-  return parsed.slots||[];
+  if(!parsed||typeof parsed!=='object'||!Array.isArray(parsed.slots)){
+    const err=new Error('기존 Gist 파일의 slots 형식이 올바르지 않아.');
+    err.isInvalidSchema=true;
+    throw err;
+  }
+  return parsed.slots;
 }
 
+let cdGistBusy=false;
 async function gistUpload(){
+  if(cdGistBusy){setGistStatus('이미 Gist 동기화가 진행 중이야.','loading');return;}
+  if(!cdBootLoaded||cdWriteLocked||window.__memoStorageLocked){setGistStatus('저장 잠금 상태라 업로드할 수 없어. 새로고침해줘.','err');return;}
   const token=document.getElementById('gist-token-input').value.trim();
   const gistId=document.getElementById('gist-id-input').value.trim();
   if(!token){setGistStatus('토큰을 입력해줘!','err');return;}
   setGistStatus('업로드 중...','loading');
-  await flushSave(); // [A단계] 디바운스 대기 중인 변경분을 확정 저장한 뒤 업로드
+  const saved=await flushSave(); // [A단계] 디바운스 대기 중인 변경분을 확정 저장한 뒤 업로드
+  if(!saved)return;
   await pushSlot(token, gistId, '수동');
 }
 
 async function pushSlot(token, gistId, deviceLabel){
-  let slots=[];
-  if(gistId){
-    try{
-      const r=await fetch('https://api.github.com/gists/'+gistId,{
+  if(cdGistBusy)return false;
+  if(!cdBootLoaded||cdWriteLocked||window.__memoStorageLocked)return false;
+  cdGistBusy=true;
+  try{
+    let slots=[],remoteFp='';
+    const newSlot={savedAt:new Date().toISOString(),device:deviceLabel,state:stripStateForSync(state)};
+    const gistFp=(r,d)=>{
+      const f=d?.files?.[GIST_FILE_NAME];
+      return JSON.stringify([r?.headers?.get?.('etag')||'',d?.updated_at||'',d?.history?.[0]?.version||'',f?.raw_url||'',f?.size||0,f?.content||'']);
+    };
+    for(let round=0;gistId&&round<=2;round++){
+      const r=await fetch('https://api.github.com/gists/'+encodeURIComponent(gistId),{
+        cache:'no-store',
         headers:{'Authorization':'token '+token,'Accept':'application/vnd.github.v3+json'}
       });
-      if(r.ok){
-        const d=await r.json();
-        const remoteSlots=await readGistSlotsFromData(d);
-        if(remoteSlots) slots=remoteSlots;
+      if(!r.ok){
+        setGistStatus('기존 Gist를 읽지 못해 업로드를 중단했어 (HTTP '+r.status+'). 기존 백업은 유지돼.','err');
+        setSyncIndicator('err');
+        return false;
       }
-    }catch(e){}
-  }
-  slots.unshift({
-    savedAt:new Date().toISOString(),
-    device:deviceLabel,
-    state:stripStateForSync(state)
-  });
-  if(slots.length>5) slots=slots.slice(0,5);
-  const body={
-    description:'CD Idea — 캐릭터 디자인 캐디 데이터',
-    public:false,
-    files:{[GIST_FILE_NAME]:{content:JSON.stringify({version:1,slots},null,2)}}
-  };
-  try{
+      const d=await r.json();
+        const curFp=gistFp(r,d);
+        if(!d?.files)throw new Error('Gist 파일 목록 확인 실패');
+        if(round&&curFp===remoteFp)break;
+        if(round===2)throw new Error('Gist가 계속 변경돼 전송을 중단했어.');
+        remoteFp=curFp;
+        if(round){
+          const latest=await readGistSlotsFromData(d);
+          if(!Array.isArray(latest))throw new Error('변경된 Gist 슬롯을 읽지 못했어.');
+          slots=latest;
+          continue;
+        }
+      if(d.files&&d.files[GIST_FILE_NAME]){
+        try{
+          const remoteSlots=await readGistSlotsFromData(d);
+          if(Array.isArray(remoteSlots)) slots=remoteSlots;
+        }catch(pe){
+          if(pe&&pe.isGistFetchError){
+            setGistStatus('기존 Gist 원본을 읽지 못해 업로드를 중단했어 ('+pe.message+'). 기존 백업은 유지돼.','err');
+            setSyncIndicator('err');
+            return false;
+          }
+          if(deviceLabel==='자동'){
+            setGistStatus('기존 Gist 데이터 형식이 손상돼 자동 업로드를 중단했어.','err');
+            setSyncIndicator('err');
+            return false;
+          }
+          if(!await showConfirm('기존 Gist 파일 JSON/형식이 손상돼 있어.\n덮어쓰고 새 백업만 저장할까?',{danger:true,confirmText:'덮어쓰기'}))return false;
+        }
+      }
+    }
+    const curRev=cdReadRev();
+    if(!cdBootLoaded||cdWriteLocked||window.__memoStorageLocked||(curRev&&cdKnownRev&&curRev!==cdKnownRev)){
+      cdWriteLocked=true;window.__memoStorageLocked=true;
+      setGistStatus('업로드 중 다른 탭 변경 또는 저장 잠금이 감지돼 전송을 중단했어. 새로고침해줘.','err');
+      setSyncIndicator('err');
+      return false;
+    }
+    slots=[newSlot,...slots].slice(0,5);
+    const body={
+      description:'CD Idea — 캐릭터 디자인 캐디 데이터',
+      public:false,
+      files:{[GIST_FILE_NAME]:{content:JSON.stringify({version:1,slots},null,2)}}
+    };
     let url='https://api.github.com/gists', method='POST';
-    if(gistId){url='https://api.github.com/gists/'+gistId;method='PATCH';}
+    if(gistId){url='https://api.github.com/gists/'+encodeURIComponent(gistId);method='PATCH';}
     const res=await fetch(url,{
       method,
       headers:{'Authorization':'token '+token,'Content-Type':'application/json','Accept':'application/vnd.github.v3+json'},
@@ -3071,7 +3563,7 @@ async function pushSlot(token, gistId, deviceLabel){
       const err=await res.json().catch(()=>({}));
       setGistStatus('오류: '+(err.message||res.status),'err');
       setSyncIndicator('err');
-      return;
+      return false;
     }
     const data=await res.json();
     localStorage.setItem(GIST_TOKEN_KEY,token);
@@ -3079,22 +3571,30 @@ async function pushSlot(token, gistId, deviceLabel){
     document.getElementById('gist-id-input').value=data.id;
     setGistStatus('업로드 완료! Gist ID를 복사해서 다른 기기에서 써봐.','ok');
     setSyncIndicator('ok');
-    toast('☁️ Gist 업로드 완료');
+    if(deviceLabel==='수동')toast('☁️ Gist 업로드 완료');
     startAutoSave();
+    return true;
   }catch(e){
-    setGistStatus('네트워크 오류: '+e.message,'err');
+    setGistStatus('네트워크 오류: '+(e&&e.message||e),'err');
     setSyncIndicator('err');
+    return false;
+  }finally{
+    cdGistBusy=false;
   }
 }
 
 async function gistDownload(){
+  const startRev=cdReadRev();
+  if(cdGistBusy){setGistStatus('이미 Gist 동기화가 진행 중이야.','loading');return;}
   const token=document.getElementById('gist-token-input').value.trim();
   const gistId=document.getElementById('gist-id-input').value.trim();
   if(!token){setGistStatus('토큰을 입력해줘!','err');return;}
   if(!gistId){setGistStatus('Gist ID를 입력해줘!','err');return;}
+  cdGistBusy=true;
   setGistStatus('슬롯 목록 가져오는 중...','loading');
   try{
-    const res=await fetch('https://api.github.com/gists/'+gistId,{
+    const res=await fetch('https://api.github.com/gists/'+encodeURIComponent(gistId),{
+      cache:'no-store',
       headers:{'Authorization':'token '+token,'Accept':'application/vnd.github.v3+json'}
     });
     if(!res.ok){
@@ -3108,14 +3608,17 @@ async function gistDownload(){
     if(!slots){setGistStatus(GIST_FILE_NAME+' 파일을 못 찾았어.','err');setSyncIndicator('err');return;}
     if(!slots.length){setGistStatus('불러올 데이터가 없어.','err');return;}
     setGistStatus('','');
-    showSlotPicker(slots, token, gistId);
+    showSlotPicker(slots, token, gistId,startRev);
   }catch(e){
-    setGistStatus('오류: '+e.message,'err');
+    setGistStatus('오류: '+(e&&e.message||e),'err');
     setSyncIndicator('err');
+  }finally{
+    cdGistBusy=false;
   }
 }
 
-function showSlotPicker(slots, token, gistId){
+function showSlotPicker(slots, token, gistId,initialRev){
+  const pickerStartRev=typeof initialRev==='string'?initialRev:cdReadRev();
   const existing=document.getElementById('slot-picker-overlay');
   if(existing)existing.remove();
   const overlay=document.createElement('div');
@@ -3125,17 +3628,36 @@ function showSlotPicker(slots, token, gistId){
   box.innerHTML='<div class="slot-picker-title">버전 선택</div><div class="slot-picker-sub">불러올 버전을 선택해봐. 현재 데이터는 덮어씌워져!</div>';
   slots.forEach((slot,i)=>{
     const t=slot.savedAt?new Date(slot.savedAt).toLocaleString('ko-KR',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'}):'알 수 없음';
-    const tabCount=slot.state?.tabs?.length||0;
-    const cardCount=(slot.state?.tabs||[]).reduce((s,t)=>s+(t.cards?.length||0),0);
+    const tabCount=Array.isArray(slot?.state?.tabs)?slot.state.tabs.length:0;
+    const cardCount=Array.isArray(slot?.state?.tabs)?slot.state.tabs.reduce((s,t)=>s+(Array.isArray(t?.cards)?t.cards.length:0),0):0;
     const btn=document.createElement('button');
     btn.className='slot-btn';
-    btn.innerHTML=`<div><div class="slot-title">${i===0?'🟢 최신':'📁 슬롯 '+(i+1)}</div><div class="slot-meta">${t} · ${slot.device||'알 수 없음'} · 탭 ${tabCount}개 / 카드 ${cardCount}개</div></div><span class="slot-arrow">›</span>`;
-    btn.onclick=()=>{
+    btn.innerHTML=`<div><div class="slot-title">${i===0?'🟢 최신':'📁 슬롯 '+(i+1)}</div><div class="slot-meta">${esc(t)} · ${esc(slot.device||'알 수 없음')} · 탭 ${esc(tabCount)}개 / 카드 ${esc(cardCount)}개</div></div><span class="slot-arrow">›</span>`;
+    btn.onclick=async()=>{
+      const valid=validateCdIdeaState(slot&&slot.state);
+      if(!valid){setGistStatus('선택한 슬롯의 데이터 형식이 올바르지 않아.','err');return;}
+      if(!await showConfirm(`이 버전(${t}, 탭 ${tabCount}개 / 카드 ${cardCount}개)으로 현재 데이터를 덮어쓸까?`,{danger:true,confirmText:'불러오기'}))return;
       overlay.remove();
-      pushHistory(); // 현재 상태 히스토리에 남기기
-      state=mergeStrippedImages(slot.state);
-      if(!state.activeTabId && state.tabs?.[0]) state.activeTabId=state.tabs[0].id;
-      save();
+      const prevState=state;
+      pushHistory();
+      state=mergeStrippedImages(valid);
+      const saved=await flushSave({force:true,expectedStartRev:pickerStartRev});
+      if(!saved){
+        if(cdLastSaveIdbCommitted){
+          if(selectMode)exitSelectMode();
+          pullTabPrefs();renderAll();
+          setGistStatus('데이터는 IndexedDB에 저장됐지만 리비전 기록에 실패해 저장을 잠갔어. 새로고침해줘.','err');
+          setSyncIndicator('err');toast('⚠ 리비전 기록 실패 · 새로고침 필요');
+          return;
+        }
+        state=prevState;
+        pullTabPrefs();renderAll();
+        setGistStatus('로컬 저장에 실패해 복원을 취소하고 기존 데이터를 유지했어.','err');
+        setSyncIndicator('err');
+        return;
+      }
+      if(selectMode)exitSelectMode();
+      pullTabPrefs();
       renderAll();
       localStorage.setItem(GIST_TOKEN_KEY,token);
       localStorage.setItem(GIST_ID_KEY,gistId);
@@ -3157,12 +3679,14 @@ function showSlotPicker(slots, token, gistId){
 }
 
 async function gistAutoSave(){
-  const token=localStorage.getItem(GIST_TOKEN_KEY);
-  const gistId=localStorage.getItem(GIST_ID_KEY);
+  if(!cdBootLoaded||cdWriteLocked||cdGistBusy||recompressRunning)return;
+  const totalCards=(state.tabs||[]).reduce((s,t)=>s+(t.cards?.length||0),0);
+  if(totalCards===0)return;
+  let token='',gistId='';try{token=localStorage.getItem(GIST_TOKEN_KEY);gistId=localStorage.getItem(GIST_ID_KEY);}catch(_){return;}
   if(!token||!gistId)return;
   await flushSave(); // [A단계] 동일
-  await pushSlot(token, gistId, '자동');
-  showAutoSaveToast();
+  const ok=await pushSlot(token, gistId, '자동');
+  if(ok) showAutoSaveToast();
 }
 
 function showAutoSaveToast(){
@@ -3173,8 +3697,7 @@ function showAutoSaveToast(){
 
 function startAutoSave(){
   if(gistAutoSaveTimer) clearInterval(gistAutoSaveTimer);
-  const token=localStorage.getItem(GIST_TOKEN_KEY);
-  const gistId=localStorage.getItem(GIST_ID_KEY);
+  let token=null,gistId=null;try{token=localStorage.getItem(GIST_TOKEN_KEY);gistId=localStorage.getItem(GIST_ID_KEY);}catch(_){return;}
   if(token&&gistId){
     gistAutoSaveTimer=setInterval(gistAutoSave, GIST_AUTO_INTERVAL);
     setSyncIndicator('ok');
