@@ -1173,22 +1173,45 @@ let rgTrackingStats={hashedImages:0,changedCards:0,ready:false};
 function rgNormHash(hash){return typeof hash==='string'&&/^[a-fA-F0-9]{64}$/.test(hash)?hash.toLowerCase():'';}
 function rgValidHash(hash){return !!rgNormHash(hash);}
 function rgHasRawHash(v){return v!=null&&v!==''&&!(typeof v==='string'&&!v.trim());}
-function rgIsDataUrl(v){if(typeof v!=='string')return false;let i=v.indexOf(','),n=0,p=0;if(i<13||!/^data:image\/[a-z0-9][a-z0-9.+-]*(?:;[a-z0-9.+-]+=[^;,]+)*;base64$/i.test(v.slice(0,i)))return false;while(++i<v.length){const c=v.charCodeAt(i);if(c===32||c===9||c===10||c===13)continue;n++;if(c===61){if(++p>2)return false}else if(p||!(c>=65&&c<=90||c>=97&&c<=122||c>=48&&c<=57||c===43||c===47))return false}return n>=4&&n%4===0}
+function rgIsDataUrl(v){
+  if(typeof v!=='string')return false;
+  const comma=v.indexOf(',');
+  if(comma<13||!/^data:image\/[a-z0-9][a-z0-9.+-]*(?:;[a-z0-9.+-]+=[^;,]+)*;base64$/i.test(v.slice(0,comma)))return false;
+  // 본문을 복사하지 않고 Base64 문자와 공백을 확인한다. 패딩은 끝에만 허용한다.
+  const start=comma+1;
+  const special=/[^A-Za-z0-9+/=]/g;
+  special.lastIndex=start;
+  let count=v.length-start;
+  while(special.test(v)){
+    const c=v.charCodeAt(special.lastIndex-1);
+    if(c!==32&&c!==9&&c!==10&&c!==13)return false;
+    count--;
+  }
+  if(count<4||count%4!==0)return false;
+  const pad=v.indexOf('=',start);
+  if(pad<0)return true;
+  let padding=1;
+  for(let i=pad+1;i<v.length;i++){
+    const c=v.charCodeAt(i);
+    if(c===32||c===9||c===10||c===13)continue;
+    if(c!==61||++padding>2)return false;
+  }
+  return true;
+}
 function rgHasAnyThumb(v){return v!=null&&v!=='';}
 function rgIsBadInlineThumb(v){return rgHasAnyThumb(v)&&!rgIsDataUrl(v);}
 function rgHasUnresolvedHashConflict(image){
   if(!image||typeof image!=='object')return false;
-  if(rgIsBadInlineThumb(image.thumb))return true;
   if(image.rgHashConflict)return true;
   if(image.thumbStripped!==undefined&&typeof image.thumbStripped!=='boolean')return true;
-  if(rgIsDataUrl(image.thumb))return false;
+  if(rgHasAnyThumb(image.thumb))return !rgIsDataUrl(image.thumb);
   const tk=rgNormHash(image.thumbKey),rh=rgNormHash(image.rgThumbHash);
   if((rgHasRawHash(image.thumbKey)&&!tk)||(rgHasRawHash(image.rgThumbHash)&&!rh))return true;
   return !!(tk&&rh&&tk!==rh);
 }
 function rgImageList(card){return [card,...(Array.isArray(card.subs)?card.subs:[])].filter(x=>x&&typeof x==='object');}
 function rgCachedThumbHash(image){
-  if(rgIsBadInlineThumb(image.thumb)||image.rgHashConflict||(image.thumbStripped!==undefined&&typeof image.thumbStripped!=='boolean'))return '';
+  if(image.rgHashConflict||(image.thumbStripped!==undefined&&typeof image.thumbStripped!=='boolean'))return '';
   if(!rgHasAnyThumb(image.thumb)){
     if(rgHasUnresolvedHashConflict(image))return '';
     // 4단계: 썸네일이 카드에 없어도, 저장소에 실제로 있는 주소면 그 주소가 곧 SHA-256 해시다.
@@ -1196,8 +1219,10 @@ function rgCachedThumbHash(image){
     if(!image.thumbStripped&&tk&&rgThumbKeys&&rgThumbKeys.has(tk))return tk;
     return '';
   }
-  if(!rgIsDataUrl(image.thumb))return '';
   const known=rgTrackedImages.get(image);
+  // 로컬 로드 때 형식을 검사한 동일 문자열만 재사용한다. 다른 출처나 바뀐 값은 다시 검사한다.
+  if(known?.validInline&&known.thumb===image.thumb)return known.hash;
+  if(rgIsBadInlineThumb(image.thumb))return '';
   if(known&&known.thumb===image.thumb)return known.hash;
   // 이동/복제된 객체의 해시는 이번 세션에 실제 확인한 동일 문자열에만 재사용한다.
   const rh=rgNormHash(image.rgThumbHash);
@@ -1230,8 +1255,8 @@ function rgAdoptLocalImageTracking(items){
   for(const card of items){
     for(const image of rgImageList(card)){
       const rh=rgNormHash(image.rgThumbHash),tk=rgNormHash(image.thumbKey);
-      if(rgIsDataUrl(image.thumb)&&!rgHasUnresolvedHashConflict(image)&&image.rgThumbHashVersion===RG_TRACKING_VERSION&&rh&&(!rgHasRawHash(image.thumbKey)||tk===rh)){
-        rgTrackedImages.set(image,{thumb:image.thumb,hash:rh});rgKnownHashSources.set(rh,image.thumb);
+      if(rgHasAnyThumb(image.thumb)&&!rgHasUnresolvedHashConflict(image)&&image.rgThumbHashVersion===RG_TRACKING_VERSION&&rh&&(!rgHasRawHash(image.thumbKey)||tk===rh)){
+        rgTrackedImages.set(image,{thumb:image.thumb,hash:rh,validInline:true});rgKnownHashSources.set(rh,image.thumb);
       }
     }
     const manifest=rgTrackingManifest(card);
@@ -1338,7 +1363,15 @@ function rgItemsFingerprint(items){
   }
   function feed(s){
     mix(s.length);
-    for(let i=0;i<s.length;i++)mix(s.charCodeAt(i));
+    // 긴 썸네일도 한 글자씩 같은 순서로 섞되, 루프 안에서는 지역 변수만 갱신한다.
+    let x=a,y=b,z=c;
+    for(let i=0;i<s.length;i++){
+      const code=s.charCodeAt(i);
+      x=Math.imul(x^code,16777619);
+      y=Math.imul(y^code,2246822519);
+      z=Math.imul(z^code,3266489917);
+    }
+    a=x;b=y;c=z;
   }
   function visit(v){
     if(v===null){mix(0);return;}
@@ -2150,7 +2183,7 @@ function rgHasThumb(image){
   if(typeof rgThumbKeys!=='undefined'&&rgThumbKeys instanceof Set)return rgThumbKeys.has(tk);
   return true;
 }
-window.rgThumbKeyExists=async function(key){
+window.rgThumbKeyExists=window.rgVerifiedThumbExists=async function(key){
   const normHash=typeof rgNormHash==='function'?rgNormHash:(v=>typeof v==='string'&&/^[a-fA-F0-9]{64}$/.test(v)?v.toLowerCase():'');
   key=normHash(key);if(!key)return false;
   try{

@@ -1884,9 +1884,8 @@ function makeCard(data,tab){
   const memoMore=el.querySelector('.memo-more');
   const memoViewBtn=el.querySelector('.memo-view-btn');
   const MEMO_CLAMP=150;
-  function applyMemoHeight(focused){
-    memo.style.height='auto';
-    const full=memo.scrollHeight;
+  function applyMemoHeight(focused,full){
+    if(full===undefined){memo.style.height='auto';full=memo.scrollHeight;}
     if(full===0&&memo.value){return;}
     const longEnough=full>MEMO_CLAMP+12;
     if(longEnough && !data.memoExpanded && !focused){
@@ -1901,6 +1900,7 @@ function makeCard(data,tab){
       ? '<i class="ti ti-chevron-up"></i> 접기'
       : '<i class="ti ti-chevron-down"></i> 더보기';
   }
+  el._memoInput=memo;
   el._applyMemoHeight=applyMemoHeight;
   memo.addEventListener('input',()=>{data.memo=memo.value;applyMemoHeight(true);save();scheduleMasonry();});
 
@@ -1942,7 +1942,6 @@ function makeCard(data,tab){
     e.preventDefault();e.stopPropagation();
     openMemoViewer(data.title||'제목 없음', memo.value||data.memo||'');
   });
-  if(data.memo)setTimeout(()=>applyMemoHeight(false),0);
 
   if(!Array.isArray(data.tags))data.tags=[];
   [ti,memo,tagInp,ptoggle,pta,pcopy,sel,memoViewBtn].forEach(e2=>e2.addEventListener('mousedown',e=>e.stopPropagation()));
@@ -2222,13 +2221,21 @@ function applyFilter(){
   const tab=activeTab();
   const boardEl=document.getElementById('board-'+tab.id);
   if(!boardEl)return;
+  const byId=new Map(tab.cards.map(card=>[card.id,card]));
+  const visible=[];
   boardEl.querySelectorAll('.idea-card').forEach(el=>{
-    const d=tab.cards.find(c=>c.id===el.dataset.id);
+    const d=byId.get(el.dataset.id);
     if(!d)return;
     const show=matchesFilters(d);
     el.style.display=show?'block':'none';
-    if(show&&el._applyMemoHeight)el._applyMemoHeight(false);
+    if(show&&el._memoInput){
+      el._memoInput.style.height='auto';
+      visible.push(el);
+    }
   });
+  // 모든 메모의 높이를 읽은 다음 한꺼번에 반영해 카드마다 레이아웃을 다시 계산하지 않는다.
+  const heights=visible.map(el=>el._memoInput.scrollHeight);
+  visible.forEach((el,i)=>el._applyMemoHeight(false,heights[i]));
   if(viewMode==='grid') layoutMasonry();
 }
 
@@ -2260,12 +2267,9 @@ function layoutMasonry(){
   const boardEl=document.getElementById('board-'+tab.id);
   if(!boardEl||!boardEl.classList.contains('grid-mode'))return;
   const GAP=6;
-  boardEl.querySelectorAll('.idea-card').forEach(card=>{
-    if(card.style.display==='none'){ card.style.gridRowEnd=''; return; }
-    const h=card.getBoundingClientRect().height;
-    const span=Math.ceil(h+GAP);
-    card.style.gridRowEnd='span '+span;
-  });
+  const cards=[...boardEl.querySelectorAll('.idea-card')];
+  const spans=cards.map(card=>card.style.display==='none'?'':'span '+Math.ceil(card.getBoundingClientRect().height+GAP));
+  cards.forEach((card,i)=>{if(card.style.gridRowEnd!==spans[i])card.style.gridRowEnd=spans[i];});
 }
 
 let masonryTimer=null;

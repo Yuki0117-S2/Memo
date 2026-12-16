@@ -247,8 +247,10 @@
     }catch(e){await release();throw e;}
   }
 
-  async function driveMainStamp(file){
-    const stamp=file?await rgReadFileStamp(file.id):'';
+  async function driveMainStamp(file,fromList=false){
+    // 최초 관측값은 같은 목록 응답에서 얻는다. 쓰기 직전과 직후에는 ID로 다시 확인한다.
+    const listed=fromList&&typeof rgDriveFileStamp==='function'&&rgDriveFileStamp(file);
+    const stamp=file?(listed||await rgReadFileStamp(file.id)):'';
     if(file&&!stamp)throw new Error('Drive 메인 파일 변경 검증 정보를 받지 못해 덮어쓰기를 중단했어.');
     return stamp;
   }
@@ -286,17 +288,61 @@
   function matchesRotationSpare(spare,id,stamp){
     return !!(spare&&id&&stamp&&spare.id===id&&spare.stamp===stamp);
   }
-  async function driveRotationTarget(name,file,stamp,slots,maxSlots,spare){
-    const files=await listDriveFilesByName(name);
+  // 저장 직후 다시 읽어 비교한 사본만 이 창에서 재사용한다.
+  // 복원은 항상 Drive에서 직접 읽고, 저장도 버전/체크섬/크기가 달라지면 다시 받는다.
+  const verifiedDriveCopies=new Map();
+  function rememberDriveCopy(file,data){
+    verifiedDriveCopies.delete(file.id);
+    const stamp=rgDriveFileStamp(file);
+    if(!stamp||!(Number(file.size)>0&&Number(file.size)<=2*1024*1024))return;
+    if(verifiedDriveCopies.size>=2)verifiedDriveCopies.delete(verifiedDriveCopies.keys().next().value);
+    verifiedDriveCopies.set(file.id,{stamp,data});
+  }
+  async function listDriveCopiesForSave(name){
+    // 두 사본이 모두 있으면 최신 목록과 각 ID의 변경 여부를 한꺼번에 조회한다.
+    // 목록이 달라졌으면 일반 경로로 돌아가 내용을 읽은 뒤 쓰기 직전에 다시 확인한다.
+    const ids=verifiedDriveCopies.size===2?[...verifiedDriveCopies.keys()]:[];
+    const [files,...stamps]=await Promise.all([listDriveFilesByName(name),
+      ...ids.map(id=>driveMainStamp({id}).catch(()=>''))]);
+    const checked=new Map();
+    if(ids.length===2&&files.length===2&&files.every(f=>{
+      const stamp=rgDriveFileStamp(f);
+      return stamp&&stamp===verifiedDriveCopies.get(f.id)?.stamp&&stamp===stamps[ids.indexOf(f.id)];
+    })){
+      for(const f of files)checked.set(f.id,rgDriveFileStamp(f));
+    }
+    for(const [id,copy] of verifiedDriveCopies){
+      if(!files.some(f=>f.id===id&&rgDriveFileStamp(f)===copy.stamp))verifiedDriveCopies.delete(id);
+    }
+    return {files,checked};
+  }
+  function readDriveCopy(file,stamp){
+    const copy=verifiedDriveCopies.get(file.id);
+    if(copy&&copy.stamp===stamp)return copy.data;
+    return readDriveFile(file.id);
+  }
+  // 창을 새로 열었을 때 작은 LoRA 메인 두 개를 함께 읽는다. 재조회로 대상이
+  // 바뀌면 이 요청의 읽기 결과도 폐기한다. 손상된 후보와 최신본의 오류는 따로 처리한다.
+  async function loraSaveReader(files){
+    if(files.length!==2||!files.every(f=>rgDriveFileStamp(f)&&Number(f.size)<=2*1024*1024))return readDriveCopy;
+    const results=await Promise.allSettled(files.map(f=>readDriveCopy(f,rgDriveFileStamp(f))));
+    return (file,stamp)=>{
+      const i=files.findIndex(f=>f.id===file.id&&rgDriveFileStamp(f)===stamp);
+      if(i<0)return readDriveCopy(file,stamp);
+      if(results[i].status==='rejected')throw results[i].reason;
+      return results[i].value;
+    };
+  }
+  async function driveRotationTarget(name,file,stamp,slots,maxSlots,spare,files,readLocal=null){
     if((files[0]?.id||'')!==(file?.id||''))throw new Error('백업 목록이 바뀌어 저장을 중단했어. 다시 저장해줘.');
-    const legacyId=files.length>1?await legacyDriveHeadId(name):'';
+    const legacyId=!readLocal&&files.length>1?await legacyDriveHeadId(name):'';
     // 정렬 방식에 따라 최신본과 구버전이 읽는 파일이 다르면 한 세대를 더 거쳐 겹치는 이력을 확인한다.
     let covered=slots,nextSpare=null,plan={target:null,stamp};
     for(const candidate of files.slice(1)){
       if(!candidate.id||candidate.id===file.id)continue;
-      const before=await driveMainStamp(candidate);
+      const before=await driveMainStamp(candidate,true);
       let data;
-      try{data=await readDriveFile(candidate.id);}
+      try{data=readLocal?await readLocal(candidate,before):await readDriveFile(candidate.id);}
       catch(e){if(e instanceof SyntaxError||e.rgSlotCorrupt)continue;throw e;}
       if(!isDriveRotationCopy(data,name)||data.slots.length>maxSlots)continue;
       if(!driveCopyCovered(slots,data.slots,maxSlots)&&!driveCopyCovered(covered,data.slots,maxSlots)&&
@@ -308,28 +354,42 @@
     if(nextSpare)plan.spare=nextSpare;
     return plan;
   }
-  async function publishDriveSlots(commit,name,source,plan,payload){
-    await commit.verify();
+  async function publishDriveSlots(commit,name,source,plan,payload,checked){
     const {target,previousStamp,stamp}=plan;
-    const legacyId=target?await legacyDriveHeadId(name):'';
-    const head=await findDriveFileByName(name);
-    if((target&&target.id===legacyId)||(head?.id||'')!==(source?.id||'')||await driveMainStamp(head)!==stamp||
-       (target&&await driveMainStamp(target)!==previousStamp))
+    if(commit){
+      await commit.verify();
+      const [legacyId,head]=await Promise.all([target?legacyDriveHeadId(name):'',findDriveFileByName(name)]);
+      if((target&&target.id===legacyId)||(head?.id||'')!==(source?.id||''))
+        throw new Error('백업 목록이 변경됐어. 목록을 확인하고 다시 저장해줘.');
+    }
+    // 같은 저장 요청에서 이미 ID로 확인한 경우만 조회를 생략한다.
+    const freshStamp=file=>checked?.get(file?.id)||driveMainStamp(file);
+    const [headStamp,targetStamp]=await Promise.all([freshStamp(source),freshStamp(target)]);
+    if(headStamp!==stamp||(target&&targetStamp!==previousStamp))
       throw new Error('다른 창이나 기기에서 백업을 변경해 저장을 중단했어. 목록을 확인하고 다시 저장해줘.');
     const written=await writeDriveFile(target?.id||null,payload,name);
     if(!written?.id||(target&&written.id!==target.id))throw new Error('새 백업 파일을 확인할 수 없어. 목록을 다시 확인해줘.');
-    const rb=await readDriveFile(written.id);
+    const [rb,files]=commit?[await readDriveFile(written.id),await listDriveFilesByName(name)]
+      :await Promise.all([readDriveFile(written.id),listDriveFilesByName(name)]);
     if(!rgJsonEqual(rb,payload))throw new Error('저장 후 백업 내용이 변경됐어. 목록을 다시 확인해줘.');
-    const files=await listDriveFilesByName(name);
-    if(!files.some(f=>f.id===written.id))throw new Error('저장 결과가 목록에 없어. 잠시 후 다시 확인해줘.');
-    const concurrent=files[0].id!==written.id||(source&&await driveMainStamp(source)!==stamp);
+    const saved=files.find(f=>f.id===written.id);
+    if(!saved)throw new Error('저장 결과가 목록에 없어. 잠시 후 다시 확인해줘.');
+    const previous=source&&files.find(f=>f.id===source.id);
+    const concurrent=files[0].id!==written.id||(source&&(commit?await driveMainStamp(source):await driveMainStamp(previous,true))!==stamp);
+    if(!commit){
+      const current=rgDriveFileStamp(saved),uploaded=rgDriveFileStamp(written);
+      if(current&&uploaded&&current!==uploaded)throw new Error('저장한 파일이 다시 변경됐어. 목록을 확인해줘.');
+      if(!concurrent&&current&&current===uploaded)rememberDriveCopy(written,rb);
+    }
     return {written,rb,note:concurrent?'\n⚠ 동시에 저장된 다른 파일이 있어. 불러오기에서 두 저장본을 확인해줘.':''};
   }
 
   async function driveMergeBeforeWrite(find,file,stamp,slots,maxSlots,spare){
     for(let round=1;round<=3;round++){
-      const cur=await find(), st=await driveMainStamp(cur);
-      if((cur?.id||'')===(file?.id||'')&&st===stamp)return {file,slots,stamp,spare};
+      // 잠금을 얻은 뒤 읽은 최신 목록을 회전 후보 검증에도 사용한다.
+      const found=await find(),files=Array.isArray(found)?found:[found].filter(Boolean);
+      const cur=files[0],st=await driveMainStamp(cur,true);
+      if((cur?.id||'')===(file?.id||'')&&st===stamp)return {file,slots,stamp,spare,files};
       if(round>=3)throw new Error('다른 기기에서 백업이 계속 갱신돼 덮어쓰기를 중단했어. 잠시 후 다시 저장해줘.');
       if(!cur||maxSlots<=1)throw new Error('다른 기기에서 백업을 변경하거나 삭제해 저장을 중단했어.');
       const latest=await readDriveFile(cur.id);
@@ -338,7 +398,7 @@
       spare=driveRotationSpare(latest,cur.name);
     }
   }
-  async function uploadDriveSlotLoRA(){
+  async function uploadDriveSlotLoRA(localLock=false){
     if(typeof window!=='undefined'&&window.__memoStorageLocked){setStatus('저장소 불러오기가 완료되지 않았거나 실패해서 Drive 저장을 막았어. 새로고침 후 다시 시도해줘.','err');return;}
     if(loraDriveBusy||driveRestoreBusy){setStatus('현재 Drive 작업이 끝날 때까지 기다려줘.','loading');return;}
     loraDriveBusy=true;
@@ -353,12 +413,18 @@
 
       // 기존 v2 메인 파일에서 이전 슬롯/이미지 참조를 읽어온다(읽기 실패 시 빈 배열 덮어쓰기 금지!).
       let prevSlots=[],spare=null;
-      const mainFile=await findDriveFileByName(mainName);
+      // 이미지와 메인 파일은 독립 조회한다. 이전 슬롯 내용은 검증된 메인과 버전이 같을 때만 재사용한다.
+      const [copies,images]=localLock?await Promise.all([
+        listDriveCopiesForSave(mainName),listDriveFilesByPrefix('lora_lab_img_')
+      ]):[{},null];
+      let {files,checked}=copies;
+      const mainFile=localLock?files[0]:await findDriveFileByName(mainName);
       let targetMainFile=mainFile;
-      const origMainStamp=await driveMainStamp(targetMainFile);
+      const origMainStamp=await driveMainStamp(targetMainFile,true);
+      const readLocal=localLock?await loraSaveReader(files):null;
       if(mainFile){
         try{
-          const d=await readDriveFile(mainFile.id);
+          const d=readLocal?await readLocal(mainFile,origMainStamp):await readDriveFile(mainFile.id);
           if(!d||typeof d!=='object'||!Array.isArray(d.slots)){
             const ok=await driveConfirm('기존 LoRA Lab Drive 백업 형식을 읽을 수 없어.\n지금 내용으로 새로 덮어쓸까? 이전 슬롯은 사라져.');
             if(!ok){setStatus('저장을 취소했어. 기존 Drive 백업은 그대로야.','err');return;}
@@ -387,7 +453,7 @@
       setStatus('Drive 이미지 목록 확인 중...','loading');
       let imgFileIds,map;
       try{
-        map=await listDriveFilesByPrefix('lora_lab_img_');
+        map=images||await listDriveFilesByPrefix('lora_lab_img_');
         imgFileIds=new Set(Object.values(map));
       }catch(e){
         throw new Error('Drive 이미지 파일 목록을 확인하지 못해 저장을 중단했어. 기존 백업은 그대로야: '+(e.message||e));
@@ -464,10 +530,14 @@
 
       const maxSlots=getDriveSlotMax();
       const currentSlot={savedAt:nowIso(),device:deviceName(),app:appLabel(),cards:mainCards};
-      commit=await acquireDriveCommit();
-      let stamp;
-      ({file:targetMainFile,slots:prevSlots,stamp,spare}=await driveMergeBeforeWrite(()=>findDriveFileByName(mainName),targetMainFile,origMainStamp,prevSlots,maxSlots,spare));
-      const plan=await driveRotationTarget(mainName,targetMainFile,stamp,prevSlots,maxSlots,spare);
+      let stamp=origMainStamp;
+      // 이미지 쓰기 또는 구형 이미지 확인을 거쳤다면 메인도 다시 확인한다.
+      if(!localLock||uploaded||(mainFile&&!prevSlots.length)||cards.some(c=>c.images.length&&!prevRef[c.id]?.imageStamp)){
+        if(!localLock)commit=await acquireDriveCommit();
+        checked=null;
+        ({file:targetMainFile,slots:prevSlots,stamp,spare,files}=await driveMergeBeforeWrite(()=>listDriveFilesByName(mainName),targetMainFile,origMainStamp,prevSlots,maxSlots,spare));
+      }
+      const plan=await driveRotationTarget(mainName,targetMainFile,stamp,prevSlots,maxSlots,spare,files,readLocal);
       const slots=[currentSlot, ...prevSlots].slice(0,maxSlots);
 
       const payload={version:2,kind:'lora-lab-drive-slots-split',appFile:mainName,updatedAt:nowIso(),slots};
@@ -476,7 +546,7 @@
       setStatus(`메인 파일 저장 중...\n메인 크기: ${formatBytes(approx)} (이미지 제외)\n이미지 파일: 신규/갱신 ${uploaded} · 재사용 ${skipped}`,'loading');
 
       mainStarted=true;
-      const {written:writtenMain,rb,note}=await publishDriveSlots(commit,mainName,targetMainFile,plan,payload);
+      const {written:writtenMain,rb,note}=await publishDriveSlots(commit,mainName,targetMainFile,plan,payload,checked);
 
       // read-back 검증: 메인을 다시 읽어 카드 수·이미지 참조 수가 기대값과 정확히 일치하는지 확인한다.
       const expectedRefCount=mainCards.filter(c=>c.imageFileId).length;
@@ -499,6 +569,74 @@
       if(commit)await commit.release();
       loraDriveBusy=false;
     }
+  }
+
+  // 복원 전용. 같은 창에서 통신 중단 후 다시 선택할 때만 사용한다.
+  // 이미지 본문은 재조립 중인 객체와 공유하고 디스크나 Drive에는 별도로 쓰지 않는다.
+  let interruptedRestore=null;
+  function clearInterruptedRestore(){
+    if(interruptedRestore)clearTimeout(interruptedRestore.timer);
+    interruptedRestore=null;
+  }
+  async function restoreDriveImages(jobs,kind,accept,report){
+    if(!jobs.length){clearInterruptedRestore();return;}
+    const prior=interruptedRestore?.kind===kind?interruptedRestore.rows:null;
+    let stamps=null;
+    // 구형 슬롯에는 파일 버전이 없다. 목록에서 버전을 얻지 못하면 해당 파일은 다시 받는다.
+    if(prior||jobs.some(j=>!j.item.imageStamp)){
+      const files=kind==='rg'?await rgExistingImageIds():await listDriveFilesByPrefix('lora_lab_img_');
+      stamps=kind==='rg'?files.stamps:files.__stamps;
+    }
+    const rows=new Map();
+    let resumed=0,halted=false;
+    const read=async job=>{
+      const {imageFileId:id,id:owner,imageSig:sig,imageStamp}=job.item;
+      const stamp=stamps?stamps.get(id):imageStamp;
+      const cached=prior?.get(id);
+      if(cached&&stamp&&cached.stamp===stamp&&cached.owner===owner&&cached.sig===sig){
+        resumed++;
+        return cached;
+      }
+      for(let attempt=0;;attempt++){
+        try{return {owner,sig,stamp,data:await readDriveFile(id)};}
+        catch(e){
+          const retry=e?.status===408||e?.status===429||(e?.status>=500&&e.status<600)||rgIsNetError(e);
+          if(!retry||attempt>=2){halted=true;throw e;}
+          if(halted)throw e;
+          await new Promise(resolve=>setTimeout(resolve,attempt?2000:750));
+          if(halted)throw e;
+        }
+      }
+    };
+    // 네트워크만 최대 세 개 병렬로 실행한다. 검증, 썸네일 기록, 카드 적용 순서는 그대로다.
+    for(let i=0;i<jobs.length;i+=3){
+      const group=jobs.slice(i,i+3);
+      report(group[0],i,jobs.length,resumed);
+      const results=await Promise.allSettled(group.map(read));
+      let failure=null;
+      for(let j=0;j<group.length;j++){
+        const result=results[j],job=group[j],id=job.item.imageFileId;
+        if(result.status==='rejected'){
+          if(!failure||result.reason?.status===401)failure=result.reason;
+          continue;
+        }
+        // 중단 전에 검증을 마친 파일도 재시도 때 다시 동일한 검증을 통과해야 한다.
+        await accept(job,result.value.data);
+        if(result.value.stamp)rows.set(id,result.value);
+      }
+      if(failure){
+        if(prior)for(const [id,row] of prior)if(!rows.has(id)&&stamps.get(id)===row.stamp)rows.set(id,row);
+        clearInterruptedRestore();
+        if(rows.size){
+          const timer=setTimeout(clearInterruptedRestore,60*60*1000);
+          timer?.unref?.();
+          interruptedRestore={kind,rows,timer};
+        }
+        const hint=rows.size?'\\n이 창을 열어 둔 채 연결을 확인하고 1시간 안에 같은 슬롯을 다시 선택하면 확인된 파일부터 이어받아.':'';
+        throw new Error('이미지 복원을 중단했어. 기존 로컬 데이터는 그대로야. '+(failure.message||failure)+hint);
+      }
+    }
+    clearInterruptedRestore();
   }
 
   async function applyDriveStateLoRA(slot,opts){
@@ -533,7 +671,7 @@
     // v2 내용 해시 시그니처가 정확히 일치할 때만 로컬 이미지를 재사용하고, Drive에 빠진 rawMetadata도 보존한다.
     const localMap=Object.create(null);
     const localRawByFile=Object.create(null);
-    const legacyCandidates=[];
+    const legacyCandidates=[],pending=[];
     const curCards=(state&&Array.isArray(state.cards))?state.cards:[];
     curCards.forEach(lc=>{
       if(!lc||typeof lc!=='object')return;
@@ -577,29 +715,9 @@
           card.images=local.images; reused++;
           setStatus(`불러오는 중 (${idx}/${total})\n로컬 재사용 ${reused} · 다운로드 ${fetched}\n${(c&&c.title||'제목 없음').slice(0,40)}`,'loading');
         }else{
-          setStatus(`이미지 불러오는 중 (${idx}/${total})\n로컬 재사용 ${reused} · 다운로드 ${fetched+1}\n${(c&&c.title||'제목 없음').slice(0,40)}`,'loading');
-          try{
-            const imgData=await readDriveFile(card.imageFileId);
-            if(!imgData||typeof imgData!=='object'||Array.isArray(imgData)||!Array.isArray(imgData.images)) throw new Error('이미지 파일 형식이 올바르지 않아');
-            if(imgData.kind!=null&&imgData.kind!=='lora-lab-card-images')throw new Error('LoRA 이미지 파일 종류가 일치하지 않아');
-            if(imgData.cardId!=null&&String(imgData.cardId)!==String(card.id)) throw new Error('다른 카드의 이미지 파일이 연결돼 있어');
-            if(!imgData.images.every(isValidLoraImg))throw new Error('이미지 파일 안에 손상된 항목이 포함되어 있어');
-            if(card.imageSig?.startsWith('v2:')){
-              if(!imgData.images.length||(expectedCount!==null&&imgData.images.length!==expectedCount))throw new Error('이미지 개수가 일치하지 않아');
-              if(loraCardImageSig(imgData)!==card.imageSig)throw new Error('이미지 내용 서명 검증에 실패했어');
-              card.images=imgData.images; fetched++;
-            }else if(loraLegacyMatches(card,imgData.images)){
-              card.images=imgData.images; fetched++;
-            }else if(localValid&&sigHasImg&&loraLegacyMatches(card,local.images)){
-              // 구버전은 같은 파일을 덮어쓰기도 했다. ID와 길이는 내용 일치의 보증이 아니다.
-              legacyCandidates.push(card.title||card.id);
-              card.images=local.images; reused++;
-            }else{
-              throw new Error('구형 슬롯의 이미지 ID·길이·개수가 실제 파일과 달라. 다른 슬롯이나 JSON 백업을 확인해줘.');
-            }
-          }catch(e){
-            throw new Error(`이미지 복원을 중단했어 (로컬 데이터는 아직 변경하지 않았어): ${(c&&c.title||card.id||'카드')} — ${(e&&e.message)||e}`);
-          }
+          pending.push({item:card,local,expectedCount,localValid,sigHasImg});
+          rebuilt.push(card);
+          continue;
         }
         delete card.imageMeta; delete card.imagesStripped; delete card.imageSig; delete card.imageFileId; delete card.imageUploadError; delete card.imageStamp;
       }else if(!Array.isArray(card.images)){
@@ -607,6 +725,30 @@
       }
       rebuilt.push(card);
     }
+    await restoreDriveImages(pending,'lora',async({item:card,local,expectedCount,localValid,sigHasImg},imgData)=>{
+      try{
+        if(!imgData||typeof imgData!=='object'||Array.isArray(imgData)||!Array.isArray(imgData.images)) throw new Error('이미지 파일 형식이 올바르지 않아');
+        if(imgData.kind!=null&&imgData.kind!=='lora-lab-card-images')throw new Error('LoRA 이미지 파일 종류가 일치하지 않아');
+        if(imgData.cardId!=null&&String(imgData.cardId)!==String(card.id)) throw new Error('다른 카드의 이미지 파일이 연결돼 있어');
+        if(!imgData.images.every(isValidLoraImg))throw new Error('이미지 파일 안에 손상된 항목이 포함되어 있어');
+        if(card.imageSig?.startsWith('v2:')){
+          if(!imgData.images.length||(expectedCount!==null&&imgData.images.length!==expectedCount))throw new Error('이미지 개수가 일치하지 않아');
+          if(loraCardImageSig(imgData)!==card.imageSig)throw new Error('이미지 내용 서명 검증에 실패했어');
+          card.images=imgData.images; fetched++;
+        }else if(loraLegacyMatches(card,imgData.images)){
+          card.images=imgData.images; fetched++;
+        }else if(localValid&&sigHasImg&&loraLegacyMatches(card,local.images)){
+          // 구버전은 같은 파일을 덮어쓰기도 했다. ID와 길이는 내용 일치의 보증이 아니다.
+          legacyCandidates.push(card.title||card.id);
+          card.images=local.images; reused++;
+        }else{
+          throw new Error('구형 슬롯의 이미지 ID·길이·개수가 실제 파일과 달라. 다른 슬롯이나 JSON 백업을 확인해줘.');
+        }
+        delete card.imageMeta; delete card.imagesStripped; delete card.imageSig; delete card.imageFileId; delete card.imageUploadError; delete card.imageStamp;
+      }catch(e){
+        throw new Error('이미지 복원을 중단했어 (로컬 데이터는 아직 변경하지 않았어): '+(card.title||card.id||'카드')+' — '+(e.message||e));
+      }
+    },({item},i,n,resumed)=>setStatus('이미지 불러오는 중 ('+(i+1)+'/'+n+')\n로컬 재사용 '+reused+' · 이어받기 '+resumed+' · 다운로드 '+(i-resumed)+'\n'+String(item.title||'제목 없음').slice(0,40),'loading'));
     if(legacyCandidates.length){
       const names=legacyCandidates.slice(0,5).join(', ')+(legacyCandidates.length>5?' 외':'');
       if(!await driveConfirm('구형 Drive 이미지가 슬롯과 다른 카드 '+legacyCandidates.length+'개가 있어.\n'+names+
@@ -769,17 +911,17 @@
     const digest=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(text));
     return Array.from(new Uint8Array(digest),b=>b.toString(16).padStart(2,'0')).join('');
   }
-  async function rgImageHash(x){ // 썸네일 글자가 있으면 그 SHA-256, 없으면 주소(=같은 값), 둘 다 없으면 빈 문자열의 SHA-256
-    if(x&&x.thumb)return await rgSha256(x.thumb);
+  async function rgImageHash(x,digest=rgSha256){ // 썸네일 글자가 있으면 그 SHA-256, 없으면 주소(=같은 값), 둘 다 없으면 빈 문자열의 SHA-256
+    if(x&&x.thumb)return await digest(x.thumb);
     const k=x&&(x.key||rgImgKey(x));
     return rgNormHex64(k)||k||await rgSha256('');
   }
-  async function rgStrongImageSig(it){
+  async function rgStrongImageSig(it,digest=rgSha256){
     const hashes=[];
     for(const sub of (Array.isArray(it.subs)?it.subs:[])){
-      if(sub&&(sub.thumb||sub.key||rgImgKey(sub)))hashes.push([sub.id||'',await rgImageHash(sub)]);
+      if(sub&&(sub.thumb||sub.key||rgImgKey(sub)))hashes.push([sub.id||'',await rgImageHash(sub,digest)]);
     }
-    return 'sha256:'+await rgSha256(JSON.stringify([await rgImageHash(it),hashes]));
+    return 'sha256:'+await rgSha256(JSON.stringify([await rgImageHash(it,digest),hashes]));
   }
   function rgDriveFileStamp(file){
     return file?.version&&file?.md5Checksum&&file?.size!=null
@@ -829,10 +971,11 @@
   async function rgExistingImageIds(){
     const ids=new Set();ids.stamps=new Map();ids.names=new Map();let pageToken='';
     do{
-      const params=new URLSearchParams({spaces:'appDataFolder',fields:'nextPageToken,files(id,name,version,md5Checksum,size)',
+      const params=new URLSearchParams({spaces:'appDataFolder',fields:'nextPageToken,incompleteSearch,files(id,name,version,md5Checksum,size)',
         q:"name contains 'rg_img_' and 'appDataFolder' in parents and trashed=false",pageSize:'1000'});
       if(pageToken)params.set('pageToken',pageToken);
       const data=await (await driveFetch(DRIVE_API+'?'+params.toString())).json();
+      if(data.incompleteSearch)throw new Error('Drive 이미지 파일 목록이 불완전해 작업을 중단했어.');
       (data.files||[]).forEach(file=>{if(file.id){ids.add(file.id);if(typeof file.name==='string'&&file.name)ids.names.set(file.id,file.name);const stamp=rgDriveFileStamp(file);if(stamp)ids.stamps.set(file.id,stamp);}});pageToken=data.nextPageToken||'';
     }while(pageToken);
     return ids;
@@ -998,9 +1141,8 @@
         if(c===32||c===9||c===10||c===13){i++;continue;}
         if(c===34){
           const s=i++;
-          let q=text.indexOf('"',i),b=text.indexOf('\\',i);
-          while(b!==-1&&(q===-1||b<q)){i=b+2;q=text.indexOf('"',i);b=text.indexOf('\\',i);}
-          i=q;
+          // JSON.parse가 문법을 검증한 뒤 문자열 끝까지만 한 번 순회한다.
+          while(i<n){const ch=text.charCodeAt(i);if(ch===34)break;i+=ch===92?2:1;}
           const top=st[st.length-1];
           if(top&&top.t===1&&top.k){
             const key=JSON.parse(text.slice(s,i+1));
@@ -1210,41 +1352,66 @@
     }
     return false;
   }
-  async function rgV3Load(){
+  // 저장할 때만 v3 색인 두 개와 슬롯 목록을 함께 조회한다. 같은 이름의 파일도 전부 유지한다.
+  async function rgListV3Files(){
+    return await listDriveFilesByName(rgV3Base()+'_drive_v3_',true);
+  }
+  async function rgCheckSaveIndexes(v3){
+    const [files,main,backup]=await Promise.all([rgListV3Files(),driveMainStamp(v3.indexFile),driveMainStamp(v3.backupFile)]);
+    const matches=(name,original,stamp,fresh)=>{
+      const file=files.find(f=>f.name===name);
+      return (file?.id||'')===(original?.id||'')&&stamp===fresh&&(!rgDriveFileStamp(file)||rgDriveFileStamp(file)===stamp);
+    };
+    if(!matches(rgV3IndexName(),v3.indexFile,v3.indexStamp,main)||
+       !matches(rgV3IndexBackupName(),v3.backupFile,v3.backupStamp,backup)){
+      throw new Error('저장 중 Drive 백업 색인이 바뀌었어. 목록을 확인하고 다시 저장해줘.');
+    }
+  }
+  async function rgV3Load(localLock=false,listing=null){
     const out={index:null,indexFile:null,backupFile:null,indexStamp:'',backupStamp:'',fromBackup:false,slotStates:{},slotObservedIds:{},slotObservedAllIds:{},slotObservedStamps:{}};
-    out.indexFile=await findDriveFileByName(rgV3IndexName());
-    out.backupFile=await findDriveFileByName(rgV3IndexBackupName());
+    const listed=listing||(localLock?await rgListV3Files():null);
+    if(listing)out.listedFiles=listing;
+    [out.indexFile,out.backupFile]=listed?
+      [rgV3IndexName(),rgV3IndexBackupName()].map(name=>listed.find(f=>f.name===name)||null):
+      await Promise.all([findDriveFileByName(rgV3IndexName()),findDriveFileByName(rgV3IndexBackupName())]);
     
     let mainIndex=null,backupIndex=null;
+    // 두 색인은 각각 검증한다. 한쪽의 JSON 손상은 반대쪽 복구를 막지 않는다.
+    const reads=listing?await Promise.allSettled([out.indexFile,out.backupFile].map(f=>f?rgNetRetry('색인 읽기',()=>readListedDriveFile(f)):null)):null;
+    const listedIndex=i=>{
+      if(reads[i].status==='rejected')throw reads[i].reason;
+      return reads[i].value;
+    };
     if(out.indexFile){
       try{
-        out.indexStamp=await rgNetRetry('본 색인 상태 확인',()=>rgReadFileStamp(out.indexFile.id));
+        out.indexStamp=(typeof rgDriveFileStamp==='function'&&rgDriveFileStamp(out.indexFile))||await rgNetRetry('본 색인 상태 확인',()=>rgReadFileStamp(out.indexFile.id));
       }catch(e){
         if(rgIsTransientOrAuthError(e))throw rgV3NetUnknown('Drive 본 색인 상태를',e);
         out.indexStamp='';
       }
-      try{const d=await rgNetRetry('본 색인 읽기',()=>readDriveFile(out.indexFile.id));if(rgV3ValidIndex(d))mainIndex=d;}catch(e){if(rgIsTransientOrAuthError(e))throw rgV3NetUnknown('Drive 본 색인을',e);}
+      try{const d=reads?listedIndex(0):await rgNetRetry('본 색인 읽기',()=>localLock?readDriveCopy(out.indexFile,out.indexStamp):readDriveFile(out.indexFile.id));if(rgV3ValidIndex(d))mainIndex=d;}catch(e){if(rgIsTransientOrAuthError(e))throw rgV3NetUnknown('Drive 본 색인을',e);}
     }
     if(out.backupFile){
       try{
-        out.backupStamp=await rgNetRetry('예비 색인 상태 확인',()=>rgReadFileStamp(out.backupFile.id));
+        out.backupStamp=(typeof rgDriveFileStamp==='function'&&rgDriveFileStamp(out.backupFile))||await rgNetRetry('예비 색인 상태 확인',()=>rgReadFileStamp(out.backupFile.id));
       }catch(e){
         if(rgIsTransientOrAuthError(e))throw rgV3NetUnknown('Drive 예비 색인 상태를',e);
         out.backupStamp='';
       }
     }
     if(out.backupFile){
-      try{const d=await rgNetRetry('예비 색인 읽기',()=>readDriveFile(out.backupFile.id));if(rgV3ValidIndex(d))backupIndex=d;}catch(e){if(rgIsTransientOrAuthError(e))throw rgV3NetUnknown('Drive 예비 색인을',e);}
+      try{const d=reads?listedIndex(1):await rgNetRetry('예비 색인 읽기',()=>localLock?readDriveCopy(out.backupFile,out.backupStamp):readDriveFile(out.backupFile.id));if(rgV3ValidIndex(d))backupIndex=d;}catch(e){if(rgIsTransientOrAuthError(e))throw rgV3NetUnknown('Drive 예비 색인을',e);}
     }
     const idxGen=mainIndex?rgV3MaxGeneration({index:mainIndex}):-1;
     const bakGen=backupIndex?rgV3MaxGeneration({index:backupIndex}):-1;
     if(bakGen>idxGen){out.index=backupIndex;out.fromBackup=true;}
     else if(mainIndex){out.index=mainIndex;out.fromBackup=false;}
     if(!out.index&&(out.indexFile||out.backupFile))throw new Error('Drive 백업 색인을 읽을 수 없어. 기존 백업을 덮어쓰지 않고 중단했어. 불러오기에서 "색인 재구성"을 눌러줘.');
-    for(const L of RG_V3_SLOTS){
+    // 슬롯 네 개의 메타데이터만 병렬로 읽는다. 모든 확인이 끝난 뒤에만 쓰기 단계로 넘어간다.
+    const results=await Promise.allSettled(RG_V3_SLOTS.map(async L=>{
       const e=out.index?.slots[L];
       if(!e||!e.fileId){
-        const ofs=await rgNetRetry('슬롯 '+L+' 확인',()=>listSlotFiles(rgV3SlotName(L)));
+        const ofs=listed?listed.filter(f=>f.name===rgV3SlotName(L)):await rgNetRetry('슬롯 '+L+' 확인',()=>listSlotFiles(rgV3SlotName(L)));
         const allIds=ofs.map(f=>f.id);
         out.slotObservedAllIds[L]=allIds;
         const orphanId=allIds[0]||'';
@@ -1252,10 +1419,12 @@
         out.slotStates[L]=allIds.length?'orphan':'empty';
         out.slotObservedIds[L]=orphanId;
         out.slotObservedStamps[L]=orphanSt;
-        continue;
+        return;
       }
-      let st='', foundId=e.fileId;
-      try{st=await rgNetRetry('슬롯 '+L+' 상태 확인',()=>rgReadFileStamp(e.fileId));}
+      // 목록의 ID와 전체 스탬프가 색인과 일치할 때만 중복 GET을 생략한다.
+      const known=listed&&listed.find(f=>f.name===rgV3SlotName(L)&&f.id===e.fileId);
+      let st=known&&rgDriveFileStamp(known),foundId=e.fileId;
+      try{if(!st||st!==e.stamp)st=await rgNetRetry('슬롯 '+L+' 상태 확인',()=>rgReadFileStamp(e.fileId));}
       catch(err){
         if(rgIsTransientOrAuthError(err))throw rgV3NetUnknown('Drive 슬롯 '+L+' 상태를',err);
         st=''; foundId='';
@@ -1275,7 +1444,9 @@
       out.slotObservedIds[L]=foundId;
       out.slotObservedStamps[L]=st;
       out.slotStates[L]=(st&&foundId===e.fileId&&st===e.stamp)?'ok':'broken';
-    }
+    }));
+    const failure=results.find(r=>r.status==='rejected');
+    if(failure)throw failure.reason;
     out.hasOrphanSlots=RG_V3_SLOTS.some(L=>out.slotStates[L]==='orphan');
     return out;
   }
@@ -1295,13 +1466,16 @@
     return pick;
   }
   async function rgV3CheckUnchanged(v3){
-    const f=await findDriveFileByName(rgV3IndexName());
-    if((f?.id||null)!==(v3.indexFile?.id||null))throw new Error('저장 중 Drive 백업 색인이 바뀌었어. 다시 저장해줘.');
-    if(f){
-      const curSt=await rgReadFileStamp(f.id);
-      if(!curSt||curSt!==v3.indexStamp)throw new Error('다른 저장 작업이 백업 색인을 변경했거나 검증 정보를 받지 못했어. 다시 저장해줘.');
-    }
-    await rgV3CheckBackupUnchanged(v3);
+    const checkMain=async()=>{
+      const f=await findDriveFileByName(rgV3IndexName());
+      if((f?.id||null)!==(v3.indexFile?.id||null))throw new Error('저장 중 Drive 백업 색인이 바뀌었어. 다시 저장해줘.');
+      if(f){
+        const curSt=await rgReadFileStamp(f.id);
+        if(!curSt||curSt!==v3.indexStamp)throw new Error('다른 저장 작업이 백업 색인을 변경했거나 검증 정보를 받지 못했어. 다시 저장해줘.');
+      }
+    };
+    const checks=await Promise.allSettled([checkMain(),rgV3CheckBackupUnchanged(v3)]);
+    for(const check of checks)if(check.status==='rejected')throw check.reason;
   }
   async function rgV3CheckBackupUnchanged(v3){
     const f=await findDriveFileByName(rgV3IndexBackupName());
@@ -1688,7 +1862,7 @@
     for(const L of RG_V3_SLOTS){
       const primary=v3.index.slots[L];
       if(!primary||v3.slotStates[L]!=='ok')continue;
-      const files=await listSlotFiles(rgV3SlotName(L));
+      const files=v3.listedFiles?v3.listedFiles.filter(f=>f.name===rgV3SlotName(L)):await listSlotFiles(rgV3SlotName(L));
       for(const f of files){
         if(indexed.has(f.id))continue;
         const stamp=rgDriveFileStamp(f);
@@ -1717,9 +1891,13 @@
     const listStartRev=typeof initialRev==='string'?initialRev:readCurrentAppRev();
     const list=q('#drive-slot-list');list.innerHTML='';
     setStatus('Drive 백업 색인 확인 중…','loading');
-    const v2File=await findDriveFileByName(rgMainFileName());
+    // 구형 v1/v2와 v3의 모든 동명 사본을 한 번에 조회한다.
+    let listing=null;
+    try{listing=await listDriveFilesByName(rgV3Base()+'_drive',true);}
+    catch(e){if(rgIsTransientOrAuthError(e))throw e;}
+    const v2File=listing?listing.find(f=>f.name===rgMainFileName()):await findDriveFileByName(rgMainFileName());
     let v3=null,v3Error=null;
-    try{v3=await rgV3Load();}catch(e){v3Error=e;}
+    try{v3=await rgV3Load(false,listing);}catch(e){v3Error=e;}
     const hasOrphanOrBroken=!!(v3&&RG_V3_SLOTS.some(L=>v3.slotStates[L]==='orphan'||v3.slotStates[L]==='broken'));
     if(!v3Error&&!v3.index&&!hasOrphanOrBroken&&!v2File)return false;
     let statusMsg='';
@@ -1751,14 +1929,14 @@
       catch(e){statusMsg+='\n다른 저장본은 확인하지 못했어: '+(e.message||e);}
     }
     if(v3?.index&&(hasOrphanOrBroken||v3.fromBackup))statusMsg+='\n⚠ 색인에 반영되지 않았거나 변경된 슬롯(또는 본·예비 색인 불일치)이 있어. 아래 "색인 재구성"을 실행해 색인을 맞춰줘.';
-    if(v3Error||v3?.index||hasOrphanOrBroken)list.appendChild(rgActionButton('🛠 색인 재구성','슬롯 파일을 끝까지 읽어 색인 2개를 다시 만들어. 슬롯과 이미지는 바꾸지 않아.',rgV3RebuildIndex));
+    if(v3Error||v3?.index||hasOrphanOrBroken)list.appendChild(rgActionButton('🛠 색인 재구성','슬롯 파일을 끝까지 읽어 색인 2개를 다시 만들어. 슬롯과 이미지는 바꾸지 않아.',()=>withDriveSaveLock(rgV3RebuildIndex)));
     if(v2File){
       list.appendChild(rgActionButton('📦 구형 백업(v2) 보기',formatBytes(Number(v2File.size)||0)+' · 목록을 읽는 데 시간이 조금 걸려',()=>rgListV2SlotsStreaming(v2File,listStartRev)));
       if(v3?.index&&rgV3MaxGeneration(v3)>=2&&rgV3LatestValid(v3))list.appendChild(rgActionButton('🧹 구형 백업(v2) 정리','v3 저장이 2번 이상 성공했어. v2 메인 파일 1개만 삭제해 (이미지 파일은 유지)',()=>rgDeleteV2(v2File)));
       if(!statusMsg)statusMsg='v3 백업이 아직 없어. 구형 백업(v2)만 있어.';
     }
     try{
-      const v1File=await findDriveFile();
+      const v1File=listing?listing.find(f=>f.name===appFileName()):await findDriveFile();
       if(v1File&&v1File.id!==v2File?.id){
         list.appendChild(rgActionButton('📦 구형 백업(v1 단일 파일) 보기',formatBytes(Number(v1File.size)||0)+' · 분리 저장 이전 백업',()=>renderSingleFileSlots(v1File,'구형 v1',listStartRev)));
       }
@@ -2215,7 +2393,7 @@
   let rgDriveUploading=false;
   // 진단 기록: 갤러리가 제공하는 통로로 단계와 그 순간의 힙 크기를 남긴다(개수만, 내용 없음). 실패해도 저장에는 영향 없음.
   function rgDriveDiag(event,fields){try{if(typeof window!=='undefined'&&typeof window.rgDriveDiag==='function')window.rgDriveDiag(event,fields||{});}catch(_){}}
-  async function uploadDriveSlotRG(){
+  async function uploadDriveSlotRG(localLock=false){
     if(typeof window!=='undefined'&&window.__memoStorageLocked){setStatus('저장소 불러오기가 완료되지 않았거나 실패해서 Drive 저장을 막았어. 새로고침 후 다시 시도해줘.','err');return;}
     if(typeof importBusy!=='undefined'&&importBusy){setStatus('JSON 불러오기가 끝난 뒤 다시 시도해줘.','err');return;}
     if(rgDriveUploading||rgDriveRecovering||rgDriveRestoring){setStatus('현재 Drive 작업이 완료될 때까지 기다려줘.','loading');return;}
@@ -2312,7 +2490,10 @@
       // v3: 미등록 슬롯과 실제 파일이 있는 손상 슬롯만 보호 검사한다.
       rgRecordSaveStage('Drive 색인 확인',0,items.length);
       setStatus('Drive 백업 색인 확인 중…','loading');
-      const v3=await rgNetRetry('Drive 색인 읽기',()=>rgV3Load());
+      const [v3,listedImages]=await Promise.all([
+        rgNetRetry('Drive 색인 읽기',()=>rgV3Load(localLock)),
+        localLock?rgNetRetry('Drive 이미지 파일 목록',()=>rgExistingImageIds()):null
+      ]);
       const prevRef=new Map();let prevInfo=null,v2File=null;
       if(v3.index||v3.hasOrphanSlots){
         const curMaxGen=v3.index?rgV3MaxGeneration(v3):0;
@@ -2382,7 +2563,7 @@
       const target=rgV3PickTarget(v3);
       setStatus('기존 Drive 이미지 파일 확인 중...','loading');
       rgRecordSaveStage('Drive 파일 목록 확인',0,items.length);
-      const existing=await rgNetRetry('Drive 이미지 파일 목록',()=>rgExistingImageIds());
+      const existing=listedImages||await rgNetRetry('Drive 이미지 파일 목록',()=>rgExistingImageIds());
       const checkpoint=rgCheckpointStore(v2File?v2File.id:'v3:'+rgV3IndexName());
       const claimedIds=new Set();
       const refFileOwners=new Map();
@@ -2562,16 +2743,16 @@
       rgRecordSaveStage('슬롯 '+target+' 본문 구성',0,mainItems.length);
       const slotBlob=await rgV3SlotBlob(slotHeader,mainItems,target);
       // 슬롯을 덮어쓰기 전에 색인이 다른 탭/기기에서 변경되지 않았는지 먼저 확인한다.
-      commit=await acquireDriveCommit();
+      if(!localLock)commit=await acquireDriveCommit();
       rgRecordSaveStage('슬롯 쓰기 전 색인 확인',idx,items.length);
-      await rgNetRetry('슬롯 쓰기 전 색인 확인',()=>rgV3CheckUnchanged(v3));
+      // 아래 checkTargetStampBeforeWrite에서 매 시도마다 색인 둘과 대상 슬롯을 연속 검증한다.
       // 대상 자리 파일: 로드 시점 관측 파일 ID·스탬프와 현재 상태를 엄격히 대조하며, 존재하는 파일의 스탬프 누락도 거부한다.
       const prevSlotEntry=v3.index?.slots?.[target]||null;
       observedId=(v3.slotObservedIds&&target in v3.slotObservedIds)?(v3.slotObservedIds[target]||''):(prevSlotEntry?.fileId||'');
       const observedStamp=(v3.slotObservedStamps&&target in v3.slotObservedStamps)?(v3.slotObservedStamps[target]||''):'';
       const oldSlotId=observedId||prevSlotEntry?.fileId||'';
       const checkTargetStampBeforeWrite=async()=>{
-        await rgV3CheckUnchanged(v3);
+        if(!localLock)await rgV3CheckUnchanged(v3);
         let curId=oldSlotId;
         let curTargetStamp='';
         if(curId){
@@ -2596,7 +2777,8 @@
         
         return null;
       };
-      await rgNetRetry('슬롯 '+target+' 파일 확인',()=>checkTargetStampBeforeWrite());
+      await rgNetRetry('슬롯 '+target+' 파일 확인',()=>localLock?
+        Promise.all([rgCheckSaveIndexes(v3),checkTargetStampBeforeWrite()]):checkTargetStampBeforeWrite());
       setStatus('슬롯 '+target+' 저장 중… ('+formatBytes(slotBlob.size)+')\n새 이미지 파일 '+uploaded+' · 기존 재사용 '+skipped,'loading');
       rgRecordSaveStage('Drive 슬롯 '+target+' 저장',idx,items.length);
       slotWriteStarted=true;
@@ -2615,19 +2797,25 @@
       if(!stampBeforeVerify)throw new Error('슬롯 '+target+' 파일의 사전 변경 검증 정보를 받지 못했어.');
       rgRecordSaveStage('슬롯 '+target+' 저장 후 내용 검증',idx,items.length);
       if(!await rgNetRetry('슬롯 '+target+' 검증',()=>rgVerifyMainBlob(writtenSlot.id,slotBlob)))throw new Error('슬롯 '+target+' 저장 후 검증 내용이 일치하지 않아.');
-      const slotStamp=await rgNetRetry('슬롯 '+target+' 상태 확인',()=>rgReadFileStamp(writtenSlot.id));
+      // 슬롯을 다시 읽은 뒤 상태와 두 색인을 함께 대조한다. 이 사이에는 다른 쓰기가 없다.
+      const [slotStamp]=await Promise.all([
+        rgNetRetry('슬롯 '+target+' 상태 확인',()=>rgReadFileStamp(writtenSlot.id)),
+        localLock?rgNetRetry('색인 변경 확인',()=>rgCheckSaveIndexes(v3)):null
+      ]);
       if(!slotStamp||slotStamp!==stampBeforeVerify)throw new Error('슬롯 '+target+' 저장 검증 중 파일이 변경돼 색인 확정을 중단했어. 기존 백업은 그대로야.');
       // 커밋: 검증을 통과한 뒤에만 색인을 바꾼다.
       rgRecordSaveStage('색인 변경 확인',idx,items.length);
-      await rgNetRetry('색인 변경 확인',()=>rgV3CheckUnchanged(v3));
+      if(!localLock)await rgNetRetry('색인 변경 확인',()=>rgV3CheckUnchanged(v3));
       const newIndex={version:3,kind:'result-gallery-drive-v3-index',appFile:rgV3IndexName(),updatedAt:nowIso(),latest:target,slots:{},
         ref:mainItems.map(m=>[m.id,m.imageFileId||'',m.imageSig||'',m.rgImageRevision??null,m.rgTrackingVersion??null,m.imageStamp||'',m.rgImageFormatVer||0,m.rgImageOwnerProof||''])};
       for(const L of RG_V3_SLOTS)newIndex.slots[L]=v3.index?.slots?.[L]||null;
       newIndex.slots[target]={fileId:writtenSlot.id,generation,savedAt,device:slotHeader.device,app:slotHeader.app,itemCount:mainItems.length,bytes:slotBlob.size,stamp:slotStamp};
       const indexBlob=new Blob([JSON.stringify(newIndex)],{type:'application/json'});
       rgRecordSaveStage('색인 저장',idx,items.length);
-      await commit.verify();
-      await rgNetRetry('색인 쓰기 직전 변경 확인',()=>rgV3CheckUnchanged(v3));
+      if(commit){
+        await commit.verify();
+        await rgNetRetry('색인 쓰기 직전 변경 확인',()=>rgV3CheckUnchanged(v3));
+      }
       mainWriteStarted=true;
       const writtenIndex=await rgWriteMainBlobRetry('색인 저장',v3.indexFile?.id||null,indexBlob,rgV3IndexName(),async()=>{
         try{await rgV3CheckUnchanged(v3);return null;}
@@ -2638,12 +2826,12 @@
         }
       });
       if(!writtenIndex?.id||!await rgNetRetry('색인 검증',()=>rgVerifyMainBlob(writtenIndex.id,indexBlob)))throw new Error('색인 저장 후 검증 내용이 일치하지 않아.');
-      let backupNote='',backupSavedOk=false;
+      let backupNote='',backupSavedOk=false,backupWrite=null;
       try{
         rgRecordSaveStage('예비 색인 변경 확인',idx,items.length);
         await rgNetRetry('예비 색인 변경 확인',()=>rgV3CheckBackupUnchanged(v3));
         rgRecordSaveStage('예비 색인 저장',idx,items.length);
-        await commit.verify();
+        if(commit)await commit.verify();
         const wb=await rgWriteMainBlobRetry('예비 색인 저장',v3.backupFile?.id||null,indexBlob,rgV3IndexBackupName(),async()=>{
           try{await rgV3CheckBackupUnchanged(v3);return null;}
           catch(e){
@@ -2652,16 +2840,48 @@
             throw e;
           }
         });
-        if(!wb?.id||!await rgNetRetry('예비 색인 검증',()=>rgVerifyMainBlob(wb.id,indexBlob)))throw new Error('검증 내용 불일치');
+        if(!wb?.id)throw new Error('예비 색인 ID 확인 실패');
+        if(!localLock&&!await rgNetRetry('예비 색인 검증',()=>rgVerifyMainBlob(wb.id,indexBlob)))throw new Error('검증 내용 불일치');
+        backupWrite=wb;
         backupSavedOk=true;
       }catch(be){backupNote='\n예비 색인 저장은 실패했어. 다음 저장 때 다시 써: '+((be&&be.message)||be);}
-      if((await findDriveFileByName(rgV3IndexName()))?.id!==writtenIndex.id||
-         !await rgNetRetry('최종 색인 확인',()=>rgVerifyMainBlob(writtenIndex.id,indexBlob)))
-        throw new Error('저장 중 다른 기기에서 색인을 변경했어. 백업 목록을 다시 확인해줘.');
-      if(backupSavedOk&&oldSlotId&&oldSlotId!==writtenSlot.id&&observedStamp)try{
-        const curOldSt=await rgReadFileStamp(oldSlotId);
-        if(curOldSt===observedStamp&&!(await rgIsSlotIdReferenced(oldSlotId)))await driveFetch(DRIVE_API+'/'+encodeURIComponent(oldSlotId),{method:'DELETE'});
-      }catch(_){}
+      if(localLock){
+        // 완료된 두 색인을 각각 바이트 단위로 비교한다. 예비 색인의 실패는 본 색인 성공과 구분한다.
+        const [files,mainOK,backupOK]=await Promise.all([
+          rgNetRetry('최종 색인 목록 확인',()=>rgListV3Files()),
+          rgNetRetry('최종 색인 확인',()=>rgVerifyMainBlob(writtenIndex.id,indexBlob)),
+          backupWrite?rgNetRetry('예비 색인 검증',()=>rgVerifyMainBlob(backupWrite.id,indexBlob)).catch(()=>false):false
+        ]);
+        const mains=files.filter(f=>f.name===rgV3IndexName()),backups=files.filter(f=>f.name===rgV3IndexBackupName());
+        const matches=(f,w)=>f?.id===w.id&&(!rgDriveFileStamp(w)||!rgDriveFileStamp(f)||rgDriveFileStamp(f)===rgDriveFileStamp(w));
+        if(!mainOK||!matches(mains[0],writtenIndex))throw new Error('저장 중 본 색인이 변경됐어. 백업 목록을 다시 확인해줘.');
+        if(backupWrite&&(!backupOK||!matches(backups[0],backupWrite))){
+          backupSavedOk=false;
+          backupNote='\n예비 색인 검증에 실패했어. 이전 슬롯 파일을 보존했어.';
+        }
+        // 실제로 검증한 두 색인만 다음 저장에서 재사용한다. 슬롯/이미지 본문은 보관하지 않는다.
+        const sameVersion=(f,w)=>!!rgDriveFileStamp(w)&&rgDriveFileStamp(f)===rgDriveFileStamp(w);
+        if(rgV3ValidIndex(newIndex)&&sameVersion(mains[0],writtenIndex)){
+          rememberDriveCopy(writtenIndex,newIndex);
+          if(backupSavedOk&&sameVersion(backups[0],backupWrite))rememberDriveCopy(backupWrite,newIndex);
+        }
+        // 같은 이름의 추가 색인이 있거나 검증 정보가 부족하면 모든 참조를 다시 검사한다.
+        if(backupSavedOk&&oldSlotId&&oldSlotId!==writtenSlot.id&&observedStamp)try{
+          const exact=mains.length===1&&backups.length===1&&sameVersion(mains[0],writtenIndex)&&
+            sameVersion(backups[0],backupWrite)&&rgV3ValidIndex(newIndex);
+          const referenced=exact?RG_V3_SLOTS.some(L=>newIndex.slots[L]?.fileId===oldSlotId):await rgIsSlotIdReferenced(oldSlotId);
+          if(!referenced&&await rgReadFileStamp(oldSlotId)===observedStamp)
+            await driveFetch(DRIVE_API+'/'+encodeURIComponent(oldSlotId),{method:'DELETE'});
+        }catch(_){}
+      }else{
+        if((await findDriveFileByName(rgV3IndexName()))?.id!==writtenIndex.id||
+           !await rgNetRetry('최종 색인 확인',()=>rgVerifyMainBlob(writtenIndex.id,indexBlob)))
+          throw new Error('저장 중 다른 기기에서 색인을 변경했어. 백업 목록을 다시 확인해줘.');
+        if(backupSavedOk&&oldSlotId&&oldSlotId!==writtenSlot.id&&observedStamp)try{
+          const curOldSt=await rgReadFileStamp(oldSlotId);
+          if(curOldSt===observedStamp&&!(await rgIsSlotIdReferenced(oldSlotId)))await driveFetch(DRIVE_API+'/'+encodeURIComponent(oldSlotId),{method:'DELETE'});
+        }catch(_){}
+      }
       const kept=RG_V3_SLOTS.filter(L=>newIndex.slots[L]).map(L=>L+'(세대 '+newIndex.slots[L].generation+')').join(' · ');
       setStatus('Drive 저장 완료!\n슬롯 '+target+' · 세대 '+generation+' · '+rgFormatSavedAt(savedAt)+' · 카드 '+mainItems.length+'장 · '+formatBytes(slotBlob.size)+'\n보관 중인 슬롯: '+kept+'\n새 이미지 파일 '+uploaded+' · 기존 재사용 '+skipped+'\n저장된 해시 재사용 '+cached+'카드 · 전체 해시 계산 '+rehashedCards+'카드\n중단 전 작업 재사용 '+resumed+'카드\n검증 OK'+(migrated?' · 기존 형식 내용 비교 '+migrated+'개':'')+(v2File?'\n구형 v2 백업은 그대로 보존했어.':'')+backupNote,'ok');
       safeToast('☁️ Drive 저장 완료 · 슬롯 '+target+' (세대 '+generation+')'+(rgNetStats&&rgNetStats.retries?' · 네트워크 재시도 '+rgNetStats.retries+'회':''));
@@ -2782,12 +3002,18 @@
       });
     };
     const rgHex64=v=>typeof v==='string'&&/^[a-fA-F0-9]{64}$/.test(v)?v.toLowerCase():'';
+    // 한 카드 안에서만 같은 문자열의 SHA-256을 재사용한다. 저장소 전체를 복제하지 않는다.
+    const cardHashes=new Map();
+    const restoreDigest=async value=>{
+      if(!cardHashes.has(value))cardHashes.set(value,await rgSha256(value));
+      return cardHashes.get(value);
+    };
     const assertOneExpectedHash=async (obj,val,label)=>{
       const exp=[...new Set([obj?.thumbKey,obj?.rgThumbHash].map(rgHex64).filter(Boolean))];
       if(exp.length>1)throw new Error(label+'의 이미지 검증 해시(thumbKey/rgThumbHash)가 서로 일치하지 않아 복원을 중단했어. 로컬 데이터는 아직 변경하지 않았어.');
       if(exp.length!==1)return;
       if(typeof val==='string'&&val){
-        const actual=rgHex64(await rgSha256(val));
+        const actual=rgHex64(await restoreDigest(val));
         if(actual!==exp[0])throw new Error(label+'가 카드의 기존 이미지 해시(thumbKey/rgThumbHash)와 일치하지 않아 복원을 중단했어. 로컬 데이터는 아직 변경하지 않았어.');
       }else if(val&&val.k){
         if(rgHex64(val.k)!==exp[0])throw new Error(label+'의 저장소 해시가 카드의 기존 이미지 해시와 일치하지 않아 복원을 중단했어. 로컬 데이터는 아직 변경하지 않았어.');
@@ -2841,11 +3067,18 @@
     // (스트리밍 복원 중 이미지 다운로드 때문에 백업 파일 연결이 오래 멈추지 않게 한다.)
     const pending=[];
     const clearImageFields=item=>{delete item.imagesStripped; delete item.imageSig; delete item.imageFileId; delete item.imageUploadError; delete item.imageHadVisual; delete item.rgImageFormatVer; delete item.rgImageOwnerProof;};
+    const verifiedKeys=new Set();
     async function verifyThumbKeyInStore(k){
       if(!k)return false;
-      const verified=await rgImgData({key:k});
-      if(!verified)return false;
-      if(typeof window!=='undefined'&&typeof window.rgThumbKeyExists==='function')return await window.rgThumbKeyExists(k);
+      if(verifiedKeys.has(k))return true;
+      // 현재 갤러리는 존재 확인과 실제 바이트 SHA-256 검증을 한 번에 수행한다.
+      if(typeof window!=='undefined'&&typeof window.rgVerifiedThumbExists==='function'){
+        if(!await window.rgVerifiedThumbExists(k))return false;
+      }else{
+        if(!await rgImgData({key:k}))return false;
+        if(typeof window!=='undefined'&&typeof window.rgThumbKeyExists==='function'&&!await window.rgThumbKeyExists(k))return false;
+      }
+      verifiedKeys.add(k);
       return true;
     }
     async function resolveThumbs(item,main,subT,preserveInline){
@@ -2902,6 +3135,7 @@
     const seenCardIds=new Set();
     const normCardId=typeof rgNormCardId==='function'?rgNormCardId:(id=>typeof id==='string'?(id.trim()?id:''):(typeof id==='number'&&Number.isFinite(id)?String(id):''));
     async function handle(src){
+      cardHashes.clear();
       if(!src||typeof src!=='object'||Array.isArray(src))throw new Error('백업 카드 형식이 올바르지 않아.');
       const cid=normCardId(src.id);
       if(!cid)throw new Error('백업 카드 ID 형식이 올바르지 않아 복원을 중단했어. 로컬 데이터는 아직 변경하지 않았어.');
@@ -2948,7 +3182,7 @@
           dressItem(item,finalMainThumb,subT,false,preserveInline,fallbackSubKeys);
           if(!item.thumb&&!item.thumbKey)item.thumb='';
           clearImageFields(item);
-        }else if(canReuseLocalSubs && String(item.imageSig||'').startsWith('sha256:') && (await rgStrongImageSig(local.imageSource))===item.imageSig && await localEntryHasAllThumbData(local)){
+        }else if(canReuseLocalSubs && String(item.imageSig||'').startsWith('sha256:') && (await rgStrongImageSig(local.imageSource,restoreDigest))===item.imageSig && await localEntryHasAllThumbData(local)){
           // 로컬에 동일 구성 이미지가 실제로 존재함 → 다운로드 생략, 로컬 것 재사용 (비분리 카드의 인라인 이미지 우선 보존)
           const preserveInline=!item.imagesStripped;
           const reusedMain=(preserveInline&&typeof item.thumb==='string'&&item.thumb)?item.thumb:local.thumb;
@@ -2979,12 +3213,9 @@
     // 2차: 미뤄둔 이미지 다운로드. 하나라도 실패하면 로컬 데이터를 바꾸지 않고 중단한다.
     // 내려받은 썸네일은 갤러리 썸네일 저장소에도 기록한다(5단계 모드면 카드에서는 빼고 주소만 남김).
     const absorb=typeof rgThumbAbsorber==='function'?await rgThumbAbsorber({expectedStartRev:startRev}):null;
-    let di=0;
-    for(const p of pending){
-      di++;const item=p.item;
-      setStatus(`이미지 불러오는 중 (${di}/${pending.length})\n로컬 재사용 ${reused} · 다운로드 ${fetched+1}\n${(p.title||'제목 없음').slice(0,40)}`,'loading');
+    await restoreDriveImages(pending,'rg',async({item},imgData)=>{
+      cardHashes.clear();
       try{
-        const imgData=await readDriveFile(item.imageFileId);
         if(!imgData||typeof imgData!=='object'||Array.isArray(imgData))throw new Error('이미지 파일 형식이 올바르지 않아.');
         if(imgData.kind!=null&&imgData.kind!=='result-gallery-item-images')throw new Error('Result Gallery 이미지 파일이 아니야.');
         if(imgData.itemId!=null&&String(imgData.itemId)!==String(item.id))throw new Error('다른 카드의 이미지 파일이 연결돼 있어.');
@@ -2998,7 +3229,7 @@
           }
         }
         if(String(item.imageSig||'').startsWith('sha256:')){
-          if((await rgStrongImageSig(imgData))!==item.imageSig)throw new Error('백업 이미지의 내용 검증에 실패했어.');
+          if((await rgStrongImageSig(imgData,restoreDigest))!==item.imageSig)throw new Error('백업 이미지의 내용 검증에 실패했어.');
         }else if(String(item.imageSig||'').startsWith('m:')){
           if(rgItemImageSig(imgData)!==item.imageSig)throw new Error('구형 백업 이미지의 시그니처가 일치하지 않아.');
         }
@@ -3035,7 +3266,7 @@
         if(absorb)await absorb.add(item);
       }catch(e){ throw new Error('이미지 복원을 중단했어. 로컬 데이터는 아직 변경하지 않았어: '+(e.message||e)); }
       clearImageFields(item);
-    }
+    },(p,i,n,resumed)=>setStatus('이미지 불러오는 중 ('+(i+1)+'/'+n+')\n로컬 재사용 '+reused+' · 이어받기 '+resumed+' · 다운로드 '+(i-resumed)+'\n'+String(p.title||'제목 없음').slice(0,40),'loading'));
     const flushThumbs=absorb?.flushLocked;
     if(state.items!==startItemsRef||digestList(state.items)!==startItemsSig||readRgRevSafe()!==startRev)
       throw new Error('Drive 복원 도중 로컬 RG 데이터가 변경돼 덮어쓰기를 중단했어. 변경 내용을 확인한 뒤 다시 복원해줘.');
@@ -3531,6 +3762,9 @@
 
     q('#drive-load-btn').onclick=listDriveSlots;
     q('#drive-forget-btn').onclick=()=>{
+      clearInterruptedRestore();
+      driveListingCache.clear();
+      verifiedDriveCopies.clear();
       try{localStorage.removeItem(DRIVE_CLIENT_KEY);}catch(_){} accessToken=''; tokenClient=null; setStatus('Drive 설정을 지웠어. 기본 Client ID로 되돌렸어.','ok');
       q('#drive-client-id').value=DEFAULT_DRIVE_CLIENT_ID||'';
     };
@@ -3690,6 +3924,8 @@
   }
 
   async function connectDrive(){
+    driveListingCache.clear();
+    verifiedDriveCopies.clear();
     try{setStatus('Drive 연결 중...','loading'); await ensureToken({prompt:'consent'}); const btn=q('#drive-sync-open'); if(btn) btn.textContent='Drive ✓'; setStatus('연결 완료. 이제 Drive 저장/불러오기를 눌러봐.','ok');}
     catch(e){setStatus('연결 실패: '+e.message,'err')}
   }
@@ -3719,7 +3955,7 @@
     const params=new URLSearchParams({
       spaces:'appDataFolder',
       orderBy:'modifiedTime desc',
-      fields:'files(id,name,modifiedTime,size)',
+      fields:'files(id,name,modifiedTime,size,version,md5Checksum)',
       q:`name='${name}' and 'appDataFolder' in parents and trashed=false`
     });
     const res=await driveFetch(DRIVE_API+'?'+params.toString());
@@ -3736,9 +3972,8 @@
       if(c===32||c===9||c===10||c===13){i++;continue;}
       if(c===34){
         const s=i++;
-        let q=text.indexOf('"',i),b=text.indexOf('\\',i);
-        while(b!==-1&&(q===-1||b<q)){i=b+2;q=text.indexOf('"',i);b=text.indexOf('\\',i);}
-        i=q;
+        // JSON.parse가 문법을 검증한 뒤 문자열 끝까지만 한 번 순회한다.
+        while(i<n){const ch=text.charCodeAt(i);if(ch===34)break;i+=ch===92?2:1;}
         const top=st[st.length-1];
         if(top&&top.t===1&&top.k){
           const key=JSON.parse(text.slice(s,i+1));
@@ -3757,7 +3992,21 @@
     }
     return val;
   }
-  async function readDriveFile(fileId){
+  // 파일 목록을 다시 열 때만 사용한다. 검증한 원문 두 개만 제한된 크기로
+  // 보관하고, 변경된 파일이나 스탬프가 없는 파일은 반드시 다시 읽는다.
+  const driveListingCache=new Map();
+  async function readListedDriveFile(file){
+    const stamp=rgDriveFileStamp(file);
+    const cached=driveListingCache.get(file.id);
+    if(stamp&&cached?.stamp===stamp)return JSON.parse(cached.text);
+    driveListingCache.delete(file.id);
+    return await readDriveFile(file.id,text=>{
+      if(!stamp||!(Number(file.size)>0&&Number(file.size)<=8*1024*1024)||text.length>8*1024*1024)return;
+      if(driveListingCache.size>=2)driveListingCache.delete(driveListingCache.keys().next().value);
+      driveListingCache.set(file.id,{stamp,text});
+    });
+  }
+  async function readDriveFile(fileId,onVerified){
     const res=await driveFetch(`${DRIVE_API}/${fileId}?alt=media`);
     let buf;
     if(typeof res.arrayBuffer==='function')buf=await res.arrayBuffer();
@@ -3779,7 +4028,9 @@
     let text;
     try{text=new TextDecoder('utf-8',{fatal:true}).decode(buf);}
     catch(e){e.rgSlotCorrupt=true;throw e;}
-    return rgParseDriveJson(text);
+    const parsed=rgParseDriveJson(text);
+    if(onVerified)onVerified(text);
+    return parsed;
   }
 
   // 임의 파일명으로 appDataFolder에서 파일 하나를 찾는다. (분리 저장용)
@@ -3788,7 +4039,7 @@
     const params=new URLSearchParams({
       spaces:'appDataFolder',
       orderBy:'modifiedTime desc',
-      fields:'files(id,name,modifiedTime,size)',
+      fields:'files(id,name,modifiedTime,size,version,md5Checksum)',
       q:`name='${safe}' and 'appDataFolder' in parents and trashed=false`
     });
     const res=await driveFetch(DRIVE_API+'?'+params.toString());
@@ -3796,7 +4047,7 @@
     return data.files?.[0]||null;
   }
 
-  async function listDriveFilesByName(name){
+  async function listDriveFilesByName(name,prefix=false){
     const safe=String(name).replace(/'/g,"\\'");
     const out=[];
     let pageToken='';
@@ -3804,7 +4055,7 @@
       const params=new URLSearchParams({
         spaces:'appDataFolder',orderBy:'modifiedTime desc',
         fields:'nextPageToken,incompleteSearch,files(id,name,createdTime,modifiedTime,size,version,md5Checksum)',
-        q:`name='${safe}' and 'appDataFolder' in parents and trashed=false`,
+        q:`name${prefix?' contains ':'='}'${safe}' and 'appDataFolder' in parents and trashed=false`,
         pageSize:'100'
       });
       if(pageToken)params.set('pageToken',pageToken);
@@ -3827,13 +4078,14 @@
     do{
       const params=new URLSearchParams({
         spaces:'appDataFolder',
-        fields:'nextPageToken,files(id,name,version,md5Checksum,size)',
+        fields:'nextPageToken,incompleteSearch,files(id,name,version,md5Checksum,size)',
         q:`name contains '${safe}' and 'appDataFolder' in parents and trashed=false`,
         pageSize:'1000'
       });
       if(pageToken) params.set('pageToken',pageToken);
       const res=await driveFetch(DRIVE_API+'?'+params.toString());
       const data=await res.json();
+      if(data.incompleteSearch)throw new Error('Drive 이미지 파일 목록이 불완전해 작업을 중단했어.');
       (data.files||[]).forEach(f=>{
         if(!f||!f.name||f.name.indexOf(prefix)!==0)return;
         if(!(f.name in map))map[f.name]=f.id;
@@ -3874,13 +4126,21 @@
     return `${t} · ${typeof slot.device==='string'&&slot.device||'기기 불명'}${count?' · '+count:''}`;
   }
 
+  async function withDriveSaveLock(saveSlots){
+    if(typeof navigator==='undefined'||typeof navigator.locks?.request!=='function')return await saveSlots(false);
+    return await navigator.locks.request('memo_drive_save_'+appFileName(),{ifAvailable:true},async lock=>{
+      if(!lock)throw new Error('다른 탭에서 Drive 저장 중이야. 끝난 뒤 다시 시도해줘.');
+      return await saveSlots(true);
+    });
+  }
   async function uploadDriveSlot(){
-    if(isLoRALabApp()) return await uploadDriveSlotLoRA();
-    if(isResultGalleryApp()) return await uploadDriveSlotRG();
+    if(isLoRALabApp()||isResultGalleryApp()){
+      try{return await withDriveSaveLock(isLoRALabApp()?uploadDriveSlotLoRA:uploadDriveSlotRG);}
+      catch(e){setStatus('Drive 저장 실패: '+(e.message||e),'err');return;}
+    }
     if(typeof window!=='undefined'&&window.__memoStorageLocked){setStatus('저장소 불러오기가 완료되지 않았거나 실패해서 Drive 저장을 막았어. 새로고침 후 다시 시도해줘.','err');return;}
     if(genericDriveBusy||driveRestoreBusy){setStatus('현재 Drive 작업이 끝날 때까지 기다려줘.','loading');return;}
     genericDriveBusy=true;
-    let commit;
     try{
       setStatus('Drive 저장 중...','loading');
       if(typeof saveResultGalleryToIndexedDBNow==='function') await saveResultGalleryToIndexedDBNow();
@@ -3888,16 +4148,26 @@
       else if(typeof flushSave==='function') { const ok=await flushSave(); if(ok===false) throw new Error('로컬 저장에 실패했어.'); }
       else if(typeof save==='function') { const ok=await save(); if(ok===false) throw new Error('로컬 저장에 실패했어.'); }
 
-      const file=await findDriveFile();
+      // 수동 저장은 동일 출처의 탭끼리만 잠근다. Web Locks 미지원 시 기존 Drive 잠금을 유지한다.
+      await withDriveSaveLock(saveStandardDriveSlots);
+    }catch(e){setStatus('Drive 저장 실패: '+(e.message||e),'err')}
+    finally{genericDriveBusy=false;}
+  }
+
+  async function saveStandardDriveSlots(localLock){
+    let commit;
+    try{
+      let {files,checked}=localLock?await listDriveCopiesForSave(appFileName()):{};
+      const file=localLock?files[0]:await findDriveFile();
       const maxSlots=getDriveSlotMax();
       let targetFile=file;
-      const origStamp=await driveMainStamp(targetFile);
+      const origStamp=await driveMainStamp(targetFile,true);
       const currentSlot={savedAt:nowIso(),device:deviceName(),app:appLabel(),state:getStateForDrive()};
       let slots=[],spare=null;
 
       if(maxSlots>1 && file){
         try{
-          const old=await readDriveFile(file.id);
+          const old=localLock?await readDriveCopy(file,origStamp):await readDriveFile(file.id);
           if(!old||typeof old!=='object'||!Array.isArray(old.slots)){
             const ok=await driveConfirm('기존 Drive 백업 형식을 읽을 수 없어.\n지금 내용으로 덮어쓸까? 이전 슬롯은 사라져.');
             if(!ok){setStatus('저장을 취소했어. 기존 Drive 백업은 그대로야.','err');return;}
@@ -3916,12 +4186,13 @@
         }
       }
       // 새 슬롯을 맨 앞에 추가하고, 앱별 최대 슬롯 수만큼만 보존한다.
-      commit=await acquireDriveCommit();
-      let stamp;
-      ({file:targetFile,slots,stamp,spare}=await driveMergeBeforeWrite(findDriveFile,targetFile,origStamp,slots,maxSlots,spare));
-      const plan=await driveRotationTarget(appFileName(),targetFile,stamp,slots,maxSlots,spare);
-      slots.unshift(currentSlot);
-      slots=slots.slice(0,maxSlots);
+      let stamp=origStamp;
+      if(!localLock){
+        commit=await acquireDriveCommit();
+        ({file:targetFile,slots,stamp,spare,files}=await driveMergeBeforeWrite(()=>listDriveFilesByName(appFileName()),targetFile,origStamp,slots,maxSlots,spare));
+      }
+      const plan=await driveRotationTarget(appFileName(),targetFile,stamp,slots,maxSlots,spare,files,localLock?readDriveCopy:null);
+      slots=[currentSlot,...slots.slice(0,maxSlots-1)];
 
       const appFile=(typeof GIST_FILE_NAME!=='undefined'&&GIST_FILE_NAME)?GIST_FILE_NAME:appFileName();
       const payload={version:1,kind:'workshop-drive-slots',appFile,updatedAt:nowIso(),slots};
@@ -3929,11 +4200,10 @@
       const approx=byteSizeOfJson(payload);
       setStatus(`Drive 업로드 준비 중...\n예상 저장 크기: ${formatBytes(approx)}\n슬롯: ${slots.length}개${isLoRALabApp()?' · LoRA Lab은 용량 보호를 위해 최신 2슬롯만 보존':''}`,'loading');
 
-      const {written,note}=await publishDriveSlots(commit,appFileName(),targetFile,plan,payload);
+      const {written,note}=await publishDriveSlots(commit,appFileName(),targetFile,plan,payload,checked);
       setStatus(`Drive 저장 완료!\n파일: ${written.name}\n슬롯: ${slots.length}개\n저장 크기: ${formatBytes(approx)}${note}`, 'ok');
       safeToast('☁️ Drive 저장 완료');
-    }catch(e){setStatus('Drive 저장 실패: '+(e.message||e),'err')}
-    finally{if(commit)await commit.release();genericDriveBusy=false;}
+    }finally{if(commit)await commit.release();}
   }
 
   function appendDriveSlots(slots,labelPrefix,listStartRev){
@@ -3971,14 +4241,20 @@
       try{return await listDriveFilesByName(name);}
       catch(e){warnings.push(label+' 목록 확인 실패: '+(e.message||e));return [];}
     };
-    const files=await listFiles(primary,lora?'LoRA v2':'Drive');
-    const legacy=lora?await listFiles(appFileName(),'구형 v1'):[];
+    let combined=null;
+    if(lora)try{combined=await listDriveFilesByName(appFileName().replace(/\.json$/,''),true);}
+    catch(e){if(rgIsTransientOrAuthError(e))throw e;}
+    const files=combined?combined.filter(f=>f.name===primary):await listFiles(primary,lora?'LoRA v2':'Drive');
+    const legacy=combined?combined.filter(f=>f.name===appFileName()):lora?await listFiles(appFileName(),'구형 v1'):[];
+    const pair=files.length===2&&files.every(f=>Number(f.size)<=8*1024*1024)
+      ?await Promise.allSettled(files.map(f=>readListedDriveFile(f))):null;
     if(!files.length&&!warnings.length&&legacy.length===1)return await renderSingleFileSlots(legacy[0],'구형 v1',rev);
     const seen=[],groups=[];
     let extra=0,covered=[],spare=null;
-    for(const file of files){
+    for(const [i,file] of files.entries()){
       try{
-        const data=await readDriveFile(file.id);
+        if(pair&&pair[i].status==='rejected')throw pair[i].reason;
+        const data=pair?pair[i].value:await readListedDriveFile(file);
         if(!Array.isArray(data?.slots)||!data.slots.length)throw new Error('슬롯 목록이 없거나 비어 있어.');
         const slots=data.slots.filter(s=>s&&typeof s==='object'&&!Array.isArray(s)&&(!lora||Array.isArray(s.state?.cards||s.cards)));
         if(!slots.length)throw new Error('읽을 수 있는 슬롯이 없어.');

@@ -869,12 +869,27 @@ async function idbPutAllCardsUnlocked(cards, opts={}){
       tx.oncomplete=doneOk;
       tx.onerror=()=>doneErr(tx.error||new Error('IndexedDB 카드 저장 실패'));
       tx.onabort=()=>doneErr(abortedConflict?new Error('다중 탭 저장 충돌'):(tx.error||new Error('IndexedDB 카드 저장 중단')));
-      let pos=0;
+      // 한 트랜잭션에서 소량씩 미리 요청한다. 큰 카드는 단독으로 처리한다.
+      // 각 put 전후에 소유권을 확인하고 충돌 시 미완료 요청까지 모두 취소한다.
+      const maxPending=12,maxChars=1024*1024;
+      let pos=0,pending=0,pendingChars=0,nextJson=null;
       const putNext=()=>{
         try{
-          if(!checkTxGuard()||pos>=uniqueCards.length)return;
-          const card=JSON.parse(JSON.stringify(uniqueCards[pos++]));
-          if(checkTxGuard())st.put(card).onsuccess=putNext;
+          if(settled||abortedConflict||!checkTxGuard())return;
+          while(pos<uniqueCards.length&&pending<maxPending){
+            if(nextJson===null)nextJson=JSON.stringify(uniqueCards[pos]);
+            const size=nextJson.length;
+            if(pending&&pendingChars+size>maxChars)break;
+            const card=JSON.parse(nextJson);
+            nextJson=null;
+            if(!checkTxGuard())return;
+            pos++;pending++;pendingChars+=size;
+            st.put(card).onsuccess=()=>{
+              pending--;pendingChars-=size;
+              putNext();
+            };
+            if(pendingChars>=maxChars)break;
+          }
         }catch(e){try{tx.abort();}catch(_){}doneErr(e);}
       };
       try{
