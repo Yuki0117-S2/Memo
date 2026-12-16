@@ -6704,7 +6704,6 @@ async function gistUpload(){
   const gistId=$('#gist-id-input').value.trim();
   if(!token){setGistStatus('토큰을 입력해줘!','err');return;}
   setGistStatus('업로드 중...','loading');
-  save();
   try{return await pushSlot(token,gistId,'수동');}
   catch(e){
     rgGistDiagnostic('gist.upload.error',{error:rgGistErrorKind(e)});
@@ -6867,7 +6866,17 @@ async function pushSlot(token,gistId,deviceLabel){
   const mode=deviceLabel==='수동'?'manual':'auto';
   rgGistBufferStart(mode);
   rgGistDiagnostic('gist.upload.start',{mode});
+  // 같은 창의 IndexedDB 저장 중에는 임시 리비전이 보인다. 저장 완료 후에만 다른 탭과 비교한다.
+  const checkLocalRevision=message=>{
+    const current=rgReadRev();
+    if(current&&current===rgOwnActiveWriteRev)throw new Error('로컬 저장이 진행 중이야. 저장이 끝난 뒤 다시 시도해줘.');
+    if(!rgBootLoaded||rgWriteLocked||window.__memoStorageLocked||(current&&rgKnownRev&&current!==rgKnownRev)){
+      rgWriteLocked=true;window.__memoStorageLocked=true;
+      throw new Error(message);
+    }
+  };
   try{
+    await saveItemsToIndexedDBNow();
     let index=null,remoteFiles=null,remoteFp='';
     const gistFp=(r,d)=>{
       const f=d?.files?.[RG_GIST_INDEX_FILE];
@@ -6914,11 +6923,8 @@ async function pushSlot(token,gistId,deviceLabel){
     if(slotContent===undefined){
     rgGistDiagnostic('gist.upload.prepare');
     await rgGistPreparePhase('copy-start');
-    const curRevPre=rgReadRev();
-    if(!rgBootLoaded||rgWriteLocked||window.__memoStorageLocked||(curRevPre&&rgKnownRev&&curRevPre!==rgKnownRev)){
-      rgWriteLocked=true;window.__memoStorageLocked=true;
-      throw new Error('업로드 준비 중 다른 탭 변경 또는 저장 잠금이 감지돼 전송을 중단했어. 새로고침해줘.');
-    }
+    if(rgOwnActiveWriteRev)await rgPersistQueue;
+    checkLocalRevision('업로드 준비 중 다른 탭 변경 또는 저장 잠금이 감지돼 전송을 중단했어. 새로고침해줘.');
     await rgVerifyInlineHashesForExport(state.items);
     const snapshot=stripStateForSync(state);
     const savedAt=new Date().toISOString();
@@ -6935,11 +6941,8 @@ async function pushSlot(token,gistId,deviceLabel){
     await rgGistPreparePhase('body-start');
     serializedBody=JSON.stringify(body);
     await rgGistPreparePhase('body-end',{chars:serializedBody.length});
-    const curRevSend=rgReadRev();
-    if(!rgBootLoaded||rgWriteLocked||window.__memoStorageLocked||(curRevSend&&rgKnownRev&&curRevSend!==rgKnownRev)){
-      rgWriteLocked=true;window.__memoStorageLocked=true;
-      throw new Error('PATCH 직전에 다른 탭 변경 또는 저장 잠금이 감지돼 전송을 중단했어. 새로고침해줘.');
-    }
+    if(rgOwnActiveWriteRev)await rgPersistQueue;
+    checkLocalRevision('PATCH 직전에 다른 탭 변경 또는 저장 잠금이 감지돼 전송을 중단했어. 새로고침해줘.');
         if(!gistId)break;
       const curRes=await rgGistFetch('upload-read','https://api.github.com/gists/'+encodeURIComponent(gistId),{cache:'no-store',headers:{'Authorization':'token '+token,'Accept':'application/vnd.github.v3+json'}});
       if(!curRes.ok)throw new Error('Gist 재확인 실패: '+curRes.status);
@@ -6954,11 +6957,8 @@ async function pushSlot(token,gistId,deviceLabel){
       }
       index=curIndex;remoteFp=curFp;
     }
-    const revNow=rgReadRev();
-    if(!rgBootLoaded||rgWriteLocked||window.__memoStorageLocked||(revNow&&rgKnownRev&&revNow!==rgKnownRev)){
-      rgWriteLocked=true;window.__memoStorageLocked=true;
-      throw new Error('다른 탭의 변경을 감지해 전송을 중단했어.');
-    }
+    if(rgOwnActiveWriteRev)await rgPersistQueue;
+    checkLocalRevision('다른 탭의 변경을 감지해 전송을 중단했어.');
     rgGistDiagnostic('gist.upload.prepared',{chars:serializedBody.length,slots:1});
     writeStarted=true;
     const response=await rgGistFetch('upload-write','https://api.github.com/gists'+(gistId?'/'+encodeURIComponent(gistId):''),{
@@ -7476,8 +7476,7 @@ async function gistAutoSave(){
   if(!Array.isArray(state.items)||!state.items.length)return; // 빈 상태 자동저장 덮어쓰기 방지
   let token='',gistId='';try{token=localStorage.getItem(GIST_TOKEN_KEY);gistId=localStorage.getItem(GIST_ID_KEY);}catch(_){return;}
   if(!token||!gistId)return;
-  save();
-  if(rgGistAutoMemoryBlocked())return;
+  if(rgGistAutoMemoryBlocked()){save();return;}
   try{
     const result=await pushSlot(token, gistId, '자동');
     if(!result?.ok)return;
