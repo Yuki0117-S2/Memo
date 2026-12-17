@@ -31,7 +31,7 @@
   }
   // HTML 대화상자: OS confirm 창을 열지 않고 페이지 안에서 확인한다.
   let driveConfirmOpen=false;
-  function driveConfirm(message){
+  function driveConfirm(message,okLabel='확인'){
     if(driveConfirmOpen)return Promise.resolve(false);
     driveConfirmOpen=true;
     return new Promise(resolve=>{
@@ -45,6 +45,7 @@
       dialog.querySelector('#drive-confirm-message').textContent=message;
       const cancel=dialog.querySelector('[data-choice="cancel"]');
       const ok=dialog.querySelector('[data-choice="ok"]');
+      ok.textContent=okLabel;
       let finished=false;
       function finish(answer){
         if(finished)return;
@@ -944,9 +945,9 @@
     }
     return true;
   }
-  async function rgReadFileStamp(id){
+  async function rgReadFileStamp(id,fresh=false,signal){
     const params=new URLSearchParams({fields:'id,version,md5Checksum,size'});
-    const file=await (await driveFetch(DRIVE_API+'/'+encodeURIComponent(id)+'?'+params.toString())).json();
+    const file=await (await driveFetch(DRIVE_API+'/'+encodeURIComponent(id)+'?'+params.toString(),fresh?{cache:'no-store',signal}:undefined)).json();
     return file.id===id?rgDriveFileStamp(file):'';
   }
   // 재개 기록은 갤러리/썸네일 DB와 독립적이다. 구형 키 전체를 유지해 v2 파일별 범위와 v3 범위를 구분한다.
@@ -1458,8 +1459,8 @@
     return false;
   }
   // 저장할 때만 v3 색인 두 개와 슬롯 목록을 함께 조회한다. 같은 이름의 파일도 전부 유지한다.
-  async function rgListV3Files(){
-    return await listDriveFilesByName(rgV3Base()+'_drive_v3_',true);
+  async function rgListV3Files(fresh=false,signal){
+    return await listDriveFilesByName(rgV3Base()+'_drive_v3_',true,fresh,true,signal);
   }
   async function rgCheckSaveIndexes(v3){
     const [files,main,backup]=await Promise.all([rgListV3Files(),driveMainStamp(v3.indexFile),driveMainStamp(v3.backupFile)]);
@@ -1475,7 +1476,7 @@
   async function rgV3Load(localLock=false,listing=null){
     const out={index:null,indexFile:null,backupFile:null,indexStamp:'',backupStamp:'',fromBackup:false,slotStates:{},slotObservedIds:{},slotObservedAllIds:{},slotObservedStamps:{}};
     const listed=listing||(localLock?await rgListV3Files():null);
-    if(listing)out.listedFiles=listing;
+    if(listed)out.listedFiles=listed;
     [out.indexFile,out.backupFile]=listed?
       [rgV3IndexName(),rgV3IndexBackupName()].map(name=>listed.find(f=>f.name===name)||null):
       await Promise.all([findDriveFileByName(rgV3IndexName()),findDriveFileByName(rgV3IndexBackupName())]);
@@ -1958,6 +1959,100 @@
       try{window.rgDriveSaveBusy=false;if(typeof window.onResultGalleryDriveSaveEnd==='function')window.onResultGalleryDriveSaveEnd();}catch(_){}
     }
   }
+  // 다른 저장본 한 개만 명시적으로 삭제한다. 이름으로 삭제 대상을 다시 고르지 않는다.
+  async function rgCheckExtraSlotFile(file,L){
+    // 기존 v3 작성기가 쓰는 머리말만 확인한다. 서버가 범위 요청을 무시해도 본문 전체를 받지 않는다.
+    const prefix=JSON.stringify({version:3,kind:'result-gallery-drive-v3-slot',appFile:rgV3SlotName(L),letter:L}).slice(0,-1)+',';
+    const expected=new TextEncoder().encode(prefix);
+    const res=await driveFetch(DRIVE_API+'/'+encodeURIComponent(file.id)+'?alt=media',
+      {cache:'no-store',headers:{Range:'bytes=0-'+(expected.length-1)}});
+    const reader=res.body?.getReader();
+    if(!reader)return false;
+    let offset=0;
+    try{
+      while(offset<expected.length){
+        const {value,done}=await reader.read();
+        if(done)return false;
+        for(let i=0;i<value.length&&offset<expected.length;i++,offset++)if(value[i]!==expected[offset])return false;
+      }
+      return true;
+    }finally{try{await reader.cancel();}catch(_){}}
+  }
+  async function rgDeleteExtraSlot(v3,L,file,label,button){
+    const stamp=rgDriveFileStamp(file),id=file.id,name=rgV3SlotName(L);
+    const fail='정상 슬롯 4개와 삭제 대상을 확실히 구분할 수 없어 삭제를 중단했어. 백업 목록을 다시 열어줘.';
+    if(!RG_V3_SLOTS.includes(L)||!stamp||!/^[-\w]+$/.test(id)||file.name!==name)throw new Error(fail);
+    const check=files=>{
+      const view=rgSlotWindow(v3.index,files,v3.indexFile,v3.backupFile);
+      const f=view?.byId.get(id);
+      if(!f||view.keep.has(id)||f.name!==name||rgDriveFileStamp(f)!==stamp||f.modifiedTime!==file.modifiedTime)throw new Error(fail);
+    };
+    const busy=()=>rgDriveUploading||rgDriveRecovering||rgDriveRestoring||driveRestoreBusy;
+    if(busy())throw new Error('진행 중인 Drive 작업이 끝난 뒤 다시 시도해줘.');
+    const detail=label+'\n'+rgFormatSavedAt(file.modifiedTime)+' · '+formatBytes(Number(file.size)||0);
+    if(!await driveConfirm(detail+'\n\n이 다른 저장본 한 개를 영구 삭제할까?\n정상 슬롯 A~D와 이미지 파일은 유지돼.\n삭제한 저장본은 되돌릴 수 없어.','영구 삭제'))return false;
+    return await withDriveSaveLock(async localLock=>{
+      if(!button.isConnected||busy())throw new Error('목록이 바뀌었거나 다른 작업이 진행 중이야. 다시 확인해줘.');
+      rgDriveUploading=true;
+      let commit;
+      try{
+        setStatus('정상 슬롯 4개와 다른 저장본을 확인하는 중…','loading');
+        if(!localLock)commit=await acquireDriveCommit();
+        check(await rgListV3Files(true));
+        // 목록을 연 뒤 바뀐 색인, 다른 파일을 가리키는 예비 색인, 중복 키는 모두 거부한다.
+        const [main,backup,validBody]=await Promise.all([
+          readDriveFile(v3.indexFile.id,null,true),readDriveFile(v3.backupFile.id,null,true),rgCheckExtraSlotFile(file,L)
+        ]);
+        if(!validBody||main?.appFile!==rgV3IndexName()||!rgJsonEqual(main,v3.index)||!rgJsonEqual(main,backup)||
+           main.ref?.some(r=>r?.[1]===id))throw new Error(fail);
+        if(commit)await commit.verify();
+        const protectedFiles=[v3.indexFile,v3.backupFile,...RG_V3_SLOTS.map(k=>{
+          const e=main.slots[k];return {id:e.fileId,stamp:e.stamp};
+        })];
+        const stamps=await Promise.all(protectedFiles.map(f=>rgReadFileStamp(f.id,true)));
+        if(protectedFiles.some((f,i)=>stamps[i]!== (f.stamp||rgDriveFileStamp(f))))throw new Error(fail);
+        const [fresh,actual]=await Promise.all([
+          rgListV3Files(true),
+          driveFetch(DRIVE_API+'/'+encodeURIComponent(id)+'?fields=id,name,version,md5Checksum,size,trashed',{cache:'no-store'}).then(r=>r.json())
+        ]);
+        check(fresh);
+        if(!button.isConnected||actual.id!==id||actual.name!==name||actual.trashed||rgDriveFileStamp(actual)!==stamp)throw new Error(fail);
+        try{await driveFetch(DRIVE_API+'/'+encodeURIComponent(id),{method:'DELETE'});}
+        catch(e){throw new Error('삭제 결과를 확인하지 못했어. 다시 삭제하기 전에 백업 목록을 열어 확인해줘. '+(e.message||e));}
+        setStatus(label+' 삭제 완료. 정상 슬롯 4개와 이미지 파일은 그대로야.','ok');
+        return true;
+      }finally{
+        if(commit)await commit.release();
+        rgDriveUploading=false;
+      }
+    });
+  }
+  function rgExtraSlotRow(v3,L,file,label,restore){
+    const row=document.createElement('div'),button=document.createElement('button');
+    row.className='drive-extra-row';
+    button.type='button';button.className='drive-extra-delete';button.textContent='삭제';
+    button.setAttribute('aria-label',label+' 삭제');
+    button.onclick=async()=>{
+      if(button.disabled)return;
+      button.disabled=true;
+      try{
+        if(await rgDeleteExtraSlot(v3,L,file,label,button)){
+          const more=row.closest('details');
+          row.remove();
+          if(more){
+            const n=more.querySelectorAll('.drive-extra-row').length;
+            const summary=more.querySelector('summary');
+            summary.textContent=(n?'다른 저장본 '+n+'개 · ':'')+'구형 백업 및 관리';
+            summary.focus({preventScroll:true});
+          }
+        }
+      }catch(e){setStatus(e.message||String(e),'err');}
+      finally{button.disabled=false;}
+    };
+    row.append(restore,button);
+    return row;
+  }
+
   // 불러오기 목록 (Result Gallery): v3 슬롯을 세대 순으로 보여주고, 구형 v2가 있으면 보기/정리 항목을 붙인다.
   // 서로 다른 버전이 같은 세대·글자에 저장하면 색인 한 곳에만 남을 수 있다.
   // 본문은 사용자가 선택할 때 읽고, 일반 복원과 동일하게 파일 상태·세대·이미지를 검증한다.
@@ -1973,7 +2068,8 @@
         const stamp=rgDriveFileStamp(f);
         if(!stamp)continue;
         const info=rgFormatSavedAt(f.modifiedTime)+' · '+formatBytes(Number(f.size)||0)+' · 선택 후 내용 검증';
-        list.appendChild(rgActionButton('📦 슬롯 '+L+' 다른 저장본 '+(++count),info,async()=>{
+        const label='슬롯 '+L+' 다른 저장본 '+(++count);
+        const restore=rgActionButton('📦 '+label,info,async()=>{
           if(await rgReadFileStamp(f.id)!==stamp)throw new Error('파일이 변경됐어. 목록을 다시 열어줘.');
           setStatus('다른 저장본을 확인하는 중…','loading');
           const r=await rgStreamMainSlots(f.id,{v3:true}),h=r.header;
@@ -1986,7 +2082,8 @@
           if(!await driveConfirm(detail+'\n현재 색인에 없는 저장본이야. 로컬 데이터를 이 저장본으로 덮어쓸까?'))return;
           await rgRestoreV3Slot(L,entry,{expectedStartRev:rev});
           setStatus('Drive 불러오기 완료.','ok');safeToast('☁️ Drive 불러오기 완료');closeModal();
-        }));
+        });
+        list.appendChild(rgExtraSlotRow(v3,L,f,label,restore));
       }
     }
     return count;
@@ -2029,21 +2126,29 @@
       });
       statusMsg='Drive 백업 슬롯 '+filled.length+'개 (v3). 불러올 슬롯을 골라줘. 현재 로컬 데이터는 덮어써져.'+(v3.fromBackup?'\n본 색인을 읽지 못해 예비 색인으로 표시했어. 다음 저장 때 본 색인을 다시 써.':'');
     }
-    if(v3?.index){
-      try{if(await rgListParallelSlots(v3,list,listStartRev))statusMsg+='\n색인 밖의 다른 저장본도 표시했어. 기기와 시각을 확인해줘.';}
+    let tools=list;
+    if(v3?.index&&rgV3LatestValid(v3)){
+      const more=document.createElement('details'),summary=document.createElement('summary');
+      more.className='drive-more-slots';
+      tools=document.createElement('div');tools.className='drive-slot-list';
+      more.append(summary,tools);list.appendChild(more);
+      let count=0;
+      try{count=await rgListParallelSlots(v3,tools,listStartRev);}
       catch(e){statusMsg+='\n다른 저장본은 확인하지 못했어: '+(e.message||e);}
+      summary.textContent=(count?'다른 저장본 '+count+'개 · ':'')+'구형 백업 및 관리';
+      if(hasOrphanOrBroken||v3.fromBackup)more.open=true;
     }
     if(v3?.index&&(hasOrphanOrBroken||v3.fromBackup))statusMsg+='\n⚠ 색인에 반영되지 않았거나 변경된 슬롯(또는 본·예비 색인 불일치)이 있어. 아래 "색인 재구성"을 실행해 색인을 맞춰줘.';
-    if(v3Error||v3?.index||hasOrphanOrBroken)list.appendChild(rgActionButton('🛠 색인 재구성','슬롯 파일을 끝까지 읽어 색인 2개를 다시 만들어. 슬롯과 이미지는 바꾸지 않아.',()=>withDriveSaveLock(rgV3RebuildIndex)));
+    if(v3Error||v3?.index||hasOrphanOrBroken)tools.appendChild(rgActionButton('🛠 색인 재구성','슬롯 파일을 끝까지 읽어 색인 2개를 다시 만들어. 슬롯과 이미지는 바꾸지 않아.',()=>withDriveSaveLock(rgV3RebuildIndex)));
     if(v2File){
-      list.appendChild(rgActionButton('📦 구형 백업(v2) 보기',formatBytes(Number(v2File.size)||0)+' · 목록을 읽는 데 시간이 조금 걸려',()=>rgListV2SlotsStreaming(v2File,listStartRev)));
-      if(v3?.index&&rgV3MaxGeneration(v3)>=2&&rgV3LatestValid(v3))list.appendChild(rgActionButton('🧹 구형 백업(v2) 정리','v3 저장이 2번 이상 성공했어. v2 메인 파일 1개만 삭제해 (이미지 파일은 유지)',()=>rgDeleteV2(v2File)));
+      tools.appendChild(rgActionButton('📦 구형 백업(v2) 보기',formatBytes(Number(v2File.size)||0)+' · 목록을 읽는 데 시간이 조금 걸려',()=>rgListV2SlotsStreaming(v2File,listStartRev)));
+      if(v3?.index&&rgV3MaxGeneration(v3)>=2&&rgV3LatestValid(v3))tools.appendChild(rgActionButton('🧹 구형 백업(v2) 정리','v3 저장이 2번 이상 성공했어. v2 메인 파일 1개만 삭제해 (이미지 파일은 유지)',()=>rgDeleteV2(v2File)));
       if(!statusMsg)statusMsg='v3 백업이 아직 없어. 구형 백업(v2)만 있어.';
     }
     try{
       const v1File=listing?listing.find(f=>f.name===appFileName()):await findDriveFile();
       if(v1File&&v1File.id!==v2File?.id){
-        list.appendChild(rgActionButton('📦 구형 백업(v1 단일 파일) 보기',formatBytes(Number(v1File.size)||0)+' · 분리 저장 이전 백업',()=>renderSingleFileSlots(v1File,'구형 v1',listStartRev)));
+        tools.appendChild(rgActionButton('📦 구형 백업(v1 단일 파일) 보기',formatBytes(Number(v1File.size)||0)+' · 분리 저장 이전 백업',()=>renderSingleFileSlots(v1File,'구형 v1',listStartRev)));
       }
     }catch(_){}
     setStatus(statusMsg,v3Error?'err':'');
@@ -2430,8 +2535,8 @@
   }
   // Result Gallery 전용: 저장한 메인 파일을 객체로 파싱하지 않고, 올린 Blob과 바이트 단위로 스트리밍 비교한다.
   // 전체 메인을 한 번 더 객체로 만들지 않아 검증 단계의 메모리 사용을 줄인다.
-  async function rgVerifyMainBlob(fileId,blob){
-    const res=await driveFetch(`${DRIVE_API}/${fileId}?alt=media`);
+  async function rgVerifyMainBlob(fileId,blob,fresh=false){
+    const res=await driveFetch(`${DRIVE_API}/${fileId}?alt=media`,fresh?{cache:'no-store'}:undefined);
     const total=blob.size;
     if(!res.body||typeof res.body.getReader!=='function'){
       const got=new Uint8Array(await res.arrayBuffer());
@@ -2498,6 +2603,160 @@
   let rgDriveUploading=false;
   // 진단 기록: 갤러리가 제공하는 통로로 단계와 그 순간의 힙 크기를 남긴다(개수만, 내용 없음). 실패해도 저장에는 영향 없음.
   function rgDriveDiag(event,fields){try{if(typeof window!=='undefined'&&typeof window.rgDriveDiag==='function')window.rgDriveDiag(event,fields||{});}catch(_){}}
+  // 쓰기 직후 목록과 파일 응답이 어긋날 때만 재조회한다. 재시도는 GET 전용이다.
+  async function rgConfirmSavedIndexes(main,backup,blob){
+    let [files,mainOK,backupOK]=await Promise.all([
+      rgNetRetry('최종 색인 목록 확인',()=>rgListV3Files(true)),
+      rgNetRetry('최종 색인 확인',()=>rgVerifyMainBlob(main.id,blob,true)),
+      backup?rgNetRetry('예비 색인 검증',()=>rgVerifyMainBlob(backup.id,blob,true)).catch(()=>false):false
+    ]);
+    const byName=(list,name)=>list.filter(f=>f.name===name);
+    let mains=byName(files,rgV3IndexName()),backups=byName(files,rgV3IndexBackupName());
+    const exact=(f,w)=>f?.id===w.id&&!!rgDriveFileStamp(w)&&rgDriveFileStamp(f)===rgDriveFileStamp(w);
+    if(!mainOK)throw new Error('본 색인을 다시 읽은 내용이 저장한 내용과 달라. 백업 목록에서 최신 슬롯을 확인해줘.');
+    if(exact(mains[0],main)&&(!backupOK||exact(backups[0],backup)))return {mains,backups,backupOK,files};
+
+    // 목록 버전만 올라간 경우도 같은 ID·체크섬·크기, 본문 전체, 읽기 전후 스탬프가 모두 일치해야 한다.
+    function problem(list,w){
+      const f=list[0];
+      if(!f)return '목록에 파일이 보이지 않아.';
+      if(f.id!==w.id)return '목록의 최신 파일 ID가 저장한 파일과 달라.';
+      if(!rgDriveFileStamp(f)||Number(f.size)!==blob.size)return '목록의 파일 크기나 버전 정보를 확인할 수 없어.';
+      if(exact(f,w))return '';
+      if(list.length!==1)return '같은 이름의 파일이 여러 개라 최신 버전을 확정할 수 없어.';
+      if((w.md5Checksum&&f.md5Checksum!==w.md5Checksum)||(w.size!=null&&String(f.size)!==String(w.size)))return '목록의 체크섬이나 파일 크기가 달라.';
+      if(w.version!=null&&(!/^\d+$/.test(w.version)||!/^\d+$/.test(f.version)||BigInt(f.version)<BigInt(w.version)))return '목록에서 저장한 버전을 확인할 수 없어.';
+      return '';
+    }
+    async function confirm(list,w,label){
+      const issue=problem(list,w);
+      if(issue)return issue;
+      const stamp=rgDriveFileStamp(list[0]);
+      return await rgNetRetry(label,async()=>{
+        if((await rgReadFileStamp(w.id,true))!==stamp)return '파일 버전과 목록이 일치하지 않아.';
+        if(!await rgVerifyMainBlob(w.id,blob,true))throw new Error(label+' 중 색인 내용이 달라졌어. 백업 목록을 확인해줘.');
+        return (await rgReadFileStamp(w.id,true))===stamp?'':'검증 중에 파일 버전이 바뀌었어.';
+      });
+    }
+    let mainIssue='',backupIssue='',backupFailed=false;
+    const delays=[350,1200];
+    for(const [attempt,delay] of delays.entries()){
+      setStatus('Drive 색인 목록을 다시 확인하는 중… 이미지는 다시 올리지 않아.','loading');
+      await new Promise(resolve=>setTimeout(resolve,delay));
+      const fresh=await rgNetRetry('최종 색인 목록 재확인',()=>rgListV3Files(true));
+      files=fresh;
+      mains=byName(fresh,rgV3IndexName());
+      backups=byName(fresh,rgV3IndexBackupName());
+      mainIssue=problem(mains,main);
+      backupIssue=backupOK&&!backupFailed?problem(backups,backup):'';
+      if(mainIssue||(backupIssue&&attempt<delays.length-1))continue;
+      const [primary,secondary]=await Promise.allSettled([
+        confirm(mains,main,'본 색인 재확인'),
+        backupOK&&!backupFailed?confirm(backups,backup,'예비 색인 재확인'):''
+      ]);
+      if(primary.status==='rejected')throw primary.reason;
+      mainIssue=primary.value;
+      if(secondary.status==='rejected')backupFailed=true;
+      backupIssue=secondary.value||'';
+      if(!mainIssue&&!backupIssue)break;
+    }
+    if(mainIssue)throw new Error('본 색인 재확인 실패. '+mainIssue+' 백업 목록에서 최신 슬롯을 확인해줘.');
+    return {mains,backups,files,backupOK:backupOK&&!backupIssue&&!backupFailed};
+  }
+
+  // 삭제 대상은 검증한 v3 색인 두 개와 네 슬롯 밖의 파일로만 한정한다.
+  function rgSlotWindow(index,files,main,backup){
+    if(!rgV3ValidIndex(index)||!main?.id||!backup?.id||main.id===backup.id||
+       Object.keys(index.slots).length!==RG_V3_SLOTS.length)return null;
+    const byId=new Map(files.map(f=>[f.id,f]));
+    if(byId.size!==files.length)return null;
+    for(const [name,w] of [[rgV3IndexName(),main],[rgV3IndexBackupName(),backup]]){
+      const matches=files.filter(f=>f.name===name);
+      if(matches.length!==1||matches[0].id!==w.id||!rgDriveFileStamp(w)||rgDriveFileStamp(matches[0])!==rgDriveFileStamp(w))return null;
+    }
+    const keep=new Set([main.id,backup.id]),gens=new Set();
+    let oldest=Infinity;
+    for(const L of RG_V3_SLOTS){
+      const e=index.slots[L],f=byId.get(e?.fileId);
+      if(!e||!f||keep.has(f.id)||gens.has(e.generation)||f.name!==rgV3SlotName(L)||
+         !e.stamp||rgDriveFileStamp(f)!==e.stamp||!(Number(f.size)>0)||(e.bytes!=null&&Number(f.size)!==e.bytes))return null;
+      keep.add(f.id);gens.add(e.generation);
+      oldest=Math.min(oldest,e.generation);
+    }
+    if(index.slots[index.latest]?.generation!==Math.max(...gens))return null;
+    return {keep,oldest,byId};
+  }
+
+  // 색인 교체 직전에 관측한 정상 슬롯만 기록한다. 작업이 끊겨도 다음 저장 때 같은 파일인지 확인한다.
+  // 이미지는 포함하지 않으며 Drive 형식은 그대로 유지한다. 기록이 없거나 읽지 못하면 삭제를 보류한다.
+  const RG_RETIRED_KEY='rg_drive_retired_slots_v1';
+  function rgRetiredSlots(){
+    const rows=rgLsGet(RG_RETIRED_KEY,[]);
+    return Array.isArray(rows)?rows.filter(r=>r&&typeof r.id==='string'&&RG_V3_SLOTS.includes(r.letter)&&
+      typeof r.stamp==='string'&&r.stamp&&rgIsValidV3Gen(r.generation)).slice(-32):[];
+  }
+  function rgRecordOldSlot(v3,L,oldId,stamp){
+    const e=v3.index?.slots?.[L];
+    if(!e||!oldId||e.fileId!==oldId||v3.slotStates[L]!=='ok'||!stamp||e.stamp!==stamp||
+       !rgIsValidV3Gen(e.generation))return null;
+    const row={id:oldId,letter:L,stamp,generation:e.generation};
+    const pending=rgRetiredSlots().filter(r=>r.id!==oldId);
+    rgLsSet(RG_RETIRED_KEY,[...pending.slice(-31),row]);
+    return row;
+  }
+
+  async function rgPruneOldSlots(index,files,main,backup,previous,commit,before){
+    const info=rgSlotWindow(index,files,main,backup);
+    if(!info)return 0;
+    const initial=new Map((before||[]).map(f=>[f.id,f]));
+    const pending=new Map(rgRetiredSlots().map(r=>[r.id,r]));
+    if(previous)pending.set(previous.id,previous);
+    function eligible(f,view){
+      if(!f||view.keep.has(f.id)||!/^[-\w]+$/.test(f.id)||!rgDriveFileStamp(f))return false;
+      const L=RG_V3_SLOTS.find(letter=>f.name===rgV3SlotName(letter));
+      if(!L)return false;
+      const row=pending.get(f.id);
+      if(row&&row.letter===L&&row.stamp===rgDriveFileStamp(f)&&row.generation<view.oldest)return true;
+      // 과거 기록이 없는 사본은 같은 슬롯의 SHA-256과 크기가 일치할 때만 정리한다.
+      const kept=view.byId.get(index.slots[L].fileId);
+      const start=initial.get(f.id);
+      if(!start||start.name!==f.name||rgDriveFileStamp(start)!==rgDriveFileStamp(f)||start.sha256Checksum!==f.sha256Checksum)return false;
+      return /^[a-f0-9]{64}$/i.test(f.sha256Checksum||'')&&f.sha256Checksum===kept.sha256Checksum&&
+        String(f.size)===String(kept.size)&&f.md5Checksum===kept.md5Checksum;
+    }
+    const retired=info.byId.get(previous?.id);
+    const extra=files.filter(f=>f!==retired&&eligible(f,info)).slice(0,2);
+    const removed=new Set();
+    for(const f of [retired,...extra]){
+      if(!eligible(f,info))continue;
+      try{
+        const signal=typeof AbortSignal!=='undefined'&&AbortSignal.timeout?AbortSignal.timeout(6000):undefined;
+        if(commit)await commit.verify();
+        if(f!==retired){
+          // 다른 저장본은 삭제 바로 전에도 두 색인과 네 슬롯, 후보의 이름·ID·스탬프를 다시 확인한다.
+          const fresh=rgSlotWindow(index,await rgListV3Files(true,signal),main,backup);
+          const again=fresh?.byId.get(f.id);
+          if(!again||again.name!==f.name||rgDriveFileStamp(again)!==rgDriveFileStamp(f)||!eligible(again,fresh))break;
+        }
+        if(await rgReadFileStamp(f.id,true,signal)!==rgDriveFileStamp(f))continue;
+        await driveFetch(DRIVE_API+'/'+encodeURIComponent(f.id),{method:'DELETE',signal});
+        removed.add(f.id);
+      }catch(_){/* 확인하지 못한 파일은 다음 저장에서 다시 검토한다. */}
+    }
+    const stored=rgRetiredSlots();
+    // 목록 반영 지연 한 번으로 재시도 기록을 잃지 않도록 누락이 연속될 때만 비운다.
+    const left=stored.filter(r=>!removed.has(r.id)&&(info.byId.has(r.id)||r.missing!==true));
+    let changed=left.length!==stored.length;
+    for(const r of left){
+      const missing=!info.byId.has(r.id);
+      if(missing!==!!r.missing){r.missing=missing;changed=true;}
+    }
+    if(changed){
+      if(left.length)rgLsSet(RG_RETIRED_KEY,left);else rgLsDel(RG_RETIRED_KEY);
+    }
+    return extra.filter(f=>removed.has(f.id)).length;
+  }
+
   async function uploadDriveSlotRG(localLock=false){
     if(typeof window!=='undefined'&&window.__memoStorageLocked){setStatus('저장소 불러오기가 완료되지 않았거나 실패해서 Drive 저장을 막았어. 새로고침 후 다시 시도해줘.','err');return;}
     if(typeof importBusy!=='undefined'&&importBusy){setStatus('JSON 불러오기가 끝난 뒤 다시 시도해줘.','err');return;}
@@ -2922,6 +3181,7 @@
         await commit.verify();
         await rgNetRetry('색인 쓰기 직전 변경 확인',()=>rgV3CheckUnchanged(v3));
       }
+      const previous=rgRecordOldSlot(v3,target,oldSlotId,observedStamp);
       mainWriteStarted=true;
       const writtenIndex=await rgWriteMainBlobRetry('색인 저장',v3.indexFile?.id||null,indexBlob,rgV3IndexName(),async()=>{
         try{await rgV3CheckUnchanged(v3);return null;}
@@ -2947,49 +3207,27 @@
           }
         });
         if(!wb?.id)throw new Error('예비 색인 ID 확인 실패');
-        if(!localLock&&!await rgNetRetry('예비 색인 검증',()=>rgVerifyMainBlob(wb.id,indexBlob)))throw new Error('검증 내용 불일치');
         backupWrite=wb;
         backupSavedOk=true;
       }catch(be){backupNote='\n예비 색인 저장은 실패했어. 다음 저장 때 다시 써: '+((be&&be.message)||be);}
-      if(localLock){
-        // 완료된 두 색인을 각각 바이트 단위로 비교한다. 예비 색인의 실패는 본 색인 성공과 구분한다.
-        const [files,mainOK,backupOK]=await Promise.all([
-          rgNetRetry('최종 색인 목록 확인',()=>rgListV3Files()),
-          rgNetRetry('최종 색인 확인',()=>rgVerifyMainBlob(writtenIndex.id,indexBlob)),
-          backupWrite?rgNetRetry('예비 색인 검증',()=>rgVerifyMainBlob(backupWrite.id,indexBlob)).catch(()=>false):false
-        ]);
-        const mains=files.filter(f=>f.name===rgV3IndexName()),backups=files.filter(f=>f.name===rgV3IndexBackupName());
-        const matches=(f,w)=>f?.id===w.id&&(!rgDriveFileStamp(w)||!rgDriveFileStamp(f)||rgDriveFileStamp(f)===rgDriveFileStamp(w));
-        if(!mainOK||!matches(mains[0],writtenIndex))throw new Error('저장 중 본 색인이 변경됐어. 백업 목록을 다시 확인해줘.');
-        if(backupWrite&&(!backupOK||!matches(backups[0],backupWrite))){
-          backupSavedOk=false;
-          backupNote='\n예비 색인 검증에 실패했어. 이전 슬롯 파일을 보존했어.';
-        }
-        // 실제로 검증한 두 색인만 다음 저장에서 재사용한다. 슬롯/이미지 본문은 보관하지 않는다.
-        const sameVersion=(f,w)=>!!rgDriveFileStamp(w)&&rgDriveFileStamp(f)===rgDriveFileStamp(w);
-        if(rgV3ValidIndex(newIndex)&&sameVersion(mains[0],writtenIndex)){
-          rememberDriveCopy(writtenIndex,newIndex);
-          if(backupSavedOk&&sameVersion(backups[0],backupWrite))rememberDriveCopy(backupWrite,newIndex);
-        }
-        // 같은 이름의 추가 색인이 있거나 검증 정보가 부족하면 모든 참조를 다시 검사한다.
-        if(backupSavedOk&&oldSlotId&&oldSlotId!==writtenSlot.id&&observedStamp)try{
-          const exact=mains.length===1&&backups.length===1&&sameVersion(mains[0],writtenIndex)&&
-            sameVersion(backups[0],backupWrite)&&rgV3ValidIndex(newIndex);
-          const referenced=exact?RG_V3_SLOTS.some(L=>newIndex.slots[L]?.fileId===oldSlotId):await rgIsSlotIdReferenced(oldSlotId);
-          if(!referenced&&await rgReadFileStamp(oldSlotId)===observedStamp)
-            await driveFetch(DRIVE_API+'/'+encodeURIComponent(oldSlotId),{method:'DELETE'});
-        }catch(_){}
-      }else{
-        if((await findDriveFileByName(rgV3IndexName()))?.id!==writtenIndex.id||
-           !await rgNetRetry('최종 색인 확인',()=>rgVerifyMainBlob(writtenIndex.id,indexBlob)))
-          throw new Error('저장 중 다른 기기에서 색인을 변경했어. 백업 목록을 다시 확인해줘.');
-        if(backupSavedOk&&oldSlotId&&oldSlotId!==writtenSlot.id&&observedStamp)try{
-          const curOldSt=await rgReadFileStamp(oldSlotId);
-          if(curOldSt===observedStamp&&!(await rgIsSlotIdReferenced(oldSlotId)))await driveFetch(DRIVE_API+'/'+encodeURIComponent(oldSlotId),{method:'DELETE'});
-        }catch(_){}
+      // 잠금 방식에 관계없이 같은 검증·재조회 기준으로 두 색인과 슬롯 목록을 확인한다.
+      const {mains,backups,backupOK,files:finalFiles}=await rgConfirmSavedIndexes(writtenIndex,backupWrite,indexBlob);
+      const confirmedMain=mains[0],confirmedBackup=backups[0];
+      if(backupWrite&&!backupOK){
+        backupSavedOk=false;
+        backupNote='\n예비 색인 검증에 실패했어. 이전 슬롯 파일을 보존했어.';
       }
-      if(backupSavedOk)try{await checkpoint.finish(mainItems);}
-      catch(_){backupNote+='\n저장은 완료됐지만 재개 정보 정리에 실패했어. 다음 저장 때 다시 정리할게.';}
+      if(localLock&&rgV3ValidIndex(newIndex)){
+        rememberDriveCopy(confirmedMain,newIndex);
+        if(backupSavedOk&&confirmedBackup)rememberDriveCopy(confirmedBackup,newIndex);
+      }
+      if(backupSavedOk)try{
+        await checkpoint.finish(mainItems);
+      }catch(_){backupNote+='\n저장은 완료됐지만 재개 정보 정리에 실패했어. 다음 저장 때 다시 정리할게.';}
+      if(backupSavedOk&&backupWrite&&confirmedMain?.id===writtenIndex.id&&confirmedBackup?.id===backupWrite.id)try{
+        const removed=await rgPruneOldSlots(newIndex,finalFiles,confirmedMain,confirmedBackup,previous,commit,v3.listedFiles);
+        if(removed)backupNote+='\n이전 저장본 '+removed+'개 정리 완료';
+      }catch(_){/* 정리 실패는 확인된 백업의 성공 여부와 분리한다. */}
       const kept=RG_V3_SLOTS.filter(L=>newIndex.slots[L]).map(L=>L+'(세대 '+newIndex.slots[L].generation+')').join(' · ');
       setStatus('Drive 저장 완료!\n슬롯 '+target+' · 세대 '+generation+' · '+rgFormatSavedAt(savedAt)+' · 카드 '+mainItems.length+'장 · '+formatBytes(slotBlob.size)+'\n보관 중인 슬롯: '+kept+'\n새 이미지 파일 '+uploaded+' · 기존 재사용 '+skipped+'\n저장된 해시 재사용 '+cached+'카드 · 전체 해시 계산 '+rehashedCards+'카드\n중단 전 작업 재사용 '+resumed+'카드\n검증 OK'+(migrated?' · 기존 형식 내용 비교 '+migrated+'개':'')+(v2File?'\n구형 v2 백업은 그대로 보존했어.':'')+backupNote,'ok');
       safeToast('☁️ Drive 저장 완료 · 슬롯 '+target+' (세대 '+generation+')'+(rgNetStats&&rgNetStats.retries?' · 네트워크 재시도 '+rgNetStats.retries+'회':''));
@@ -3815,6 +4053,13 @@
       .drive-sync-field{display:grid;gap:4px;margin:8px 0}.drive-sync-field label{font-size:10px;color:var(--text3,#999);letter-spacing:.5px;text-transform:uppercase;font-weight:800}.drive-sync-field input{width:100%;background:var(--bg2,#f7f6f3);border:.5px solid var(--border,rgba(0,0,0,.1));border-radius:8px;color:var(--text,#111);font-size:12px;padding:8px 9px;outline:0;font-family:inherit}.drive-sync-field input:focus{border-color:#8888CC}
       .drive-sync-actions{display:flex;gap:7px;flex-wrap:wrap;margin-top:10px}.drive-sync-actions button{border:0;border-radius:8px;padding:8px 12px;font-size:12px;font-weight:700;cursor:pointer;font-family:inherit}.drive-main{background:#8888CC;color:#fff}.drive-sub{background:var(--bg2,#f7f6f3);color:var(--text2,#555);border:.5px solid var(--border,rgba(0,0,0,.1))!important}.drive-danger{background:#BB6688;color:#fff}
       .drive-sync-status{font-size:12px;line-height:1.55;margin-top:10px;color:var(--text3,#999);white-space:pre-wrap}.drive-sync-status.ok{color:#6AC8B0}.drive-sync-status.err{color:#BB6688}.drive-sync-status.loading{color:#CCAA88}
+      .drive-extra-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;align-items:center}
+      .drive-extra-delete{font:inherit;font-size:12px;font-weight:600;color:var(--text,#222);border:1px solid #BB6688;background:transparent;border-radius:8px;padding:10px 12px;cursor:pointer}
+      .drive-extra-delete:hover,.drive-extra-delete:focus-visible{background:#BB668822;outline:1px solid #BB6688}
+      .drive-extra-delete:disabled{opacity:.55;cursor:wait}
+      .drive-more-slots>summary{cursor:pointer;padding:10px 4px;font-size:13px;font-weight:600;opacity:.85}
+      .drive-more-slots:not([open])>.drive-slot-list{display:none}
+      .drive-more-slots>.drive-slot-list{margin-top:3px}
       .drive-slot-list{display:grid;gap:7px;margin-top:12px}.drive-slot{display:flex;align-items:center;justify-content:space-between;gap:10px;width:100%;text-align:left;background:var(--bg2,#f7f6f3);border:.5px solid var(--border,rgba(0,0,0,.1));border-radius:8px;padding:10px;cursor:pointer;color:var(--text,#111);font-family:inherit}.drive-slot:hover{border-color:#8888CC}.drive-slot b{display:block;font-size:12px}.drive-slot span{display:block;font-size:11px;color:var(--text3,#999);margin-top:3px}.drive-slot i{font-style:normal;color:#8888CC;font-size:18px}
     `;
     document.head.appendChild(st);
@@ -4294,8 +4539,8 @@
     }
     return await readDriveFile(file.id,remember);
   }
-  async function readDriveFile(fileId,onVerified){
-    const res=await driveFetch(`${DRIVE_API}/${fileId}?alt=media`);
+  async function readDriveFile(fileId,onVerified,fresh=false){
+    const res=await driveFetch(`${DRIVE_API}/${fileId}?alt=media`,fresh?{cache:'no-store'}:undefined);
     let buf;
     if(typeof res.arrayBuffer==='function')buf=await res.arrayBuffer();
     else if(res.body&&typeof res.body.getReader==='function'){
@@ -4335,19 +4580,19 @@
     return data.files?.[0]||null;
   }
 
-  async function listDriveFilesByName(name,prefix=false){
+  async function listDriveFilesByName(name,prefix=false,fresh=false,slotHashes=false,signal){
     const safe=String(name).replace(/'/g,"\\'");
     const out=[];
     let pageToken='';
     do{
       const params=new URLSearchParams({
         spaces:'appDataFolder',orderBy:'modifiedTime desc',
-        fields:'nextPageToken,incompleteSearch,files(id,name,createdTime,modifiedTime,size,version,md5Checksum)',
+        fields:'nextPageToken,incompleteSearch,files(id,name,createdTime,modifiedTime,size,version,md5Checksum'+(slotHashes?',sha256Checksum':'')+')',
         q:`name${prefix?' contains ':'='}'${safe}' and 'appDataFolder' in parents and trashed=false`,
         pageSize:'100'
       });
       if(pageToken)params.set('pageToken',pageToken);
-      const res=await driveFetch(DRIVE_API+'?'+params.toString());
+      const res=await driveFetch(DRIVE_API+'?'+params.toString(),fresh?{cache:'no-store',signal}:undefined);
       const data=await res.json();
       if(data.incompleteSearch)throw new Error('Drive 파일 목록이 불완전해 작업을 중단했어.');
       if(Array.isArray(data.files))out.push(...data.files.filter(f=>f&&f.id));
