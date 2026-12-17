@@ -3763,6 +3763,7 @@
     q('#drive-load-btn').onclick=listDriveSlots;
     q('#drive-forget-btn').onclick=()=>{
       clearInterruptedRestore();
+      clearDriveParts();
       driveListingCache.clear();
       verifiedDriveCopies.clear();
       try{localStorage.removeItem(DRIVE_CLIENT_KEY);}catch(_){} accessToken=''; tokenClient=null; setStatus('Drive 설정을 지웠어. 기본 Client ID로 되돌렸어.','ok');
@@ -3971,9 +3972,16 @@
       const c=text.charCodeAt(i);
       if(c===32||c===9||c===10||c===13){i++;continue;}
       if(c===34){
-        const s=i++;
-        // JSON.parse가 문법을 검증한 뒤 문자열 끝까지만 한 번 순회한다.
-        while(i<n){const ch=text.charCodeAt(i);if(ch===34)break;i+=ch===92?2:1;}
+        const s=i;
+        // JSON.parse로 문법을 확인했다. 따옴표 직전의 역슬래시가 홀수일 때만 다음 따옴표를 찾는다.
+        // 긴 이미지 문자열도 매 문자마다 JS 코드를 실행하지 않는다.
+        do{
+          i=text.indexOf('"',i+1);
+          if(i<0)throw new SyntaxError('JSON 문자열이 끝나지 않았어.');
+          let p=i;
+          while(p>s&&text.charCodeAt(p-1)===92)p--;
+          if((i-p)%2===0)break;
+        }while(true);
         const top=st[st.length-1];
         if(top&&top.t===1&&top.k){
           const key=JSON.parse(text.slice(s,i+1));
@@ -3992,19 +4000,190 @@
     }
     return val;
   }
-  // 파일 목록을 다시 열 때만 사용한다. 검증한 원문 두 개만 제한된 크기로
-  // 보관하고, 변경된 파일이나 스탬프가 없는 파일은 반드시 다시 읽는다.
+  // 일반 앱은 슬롯 전체가 한 JSON이다. 받은 바이트만 같은 창에 임시 보관하며
+  // 앱의 state, IndexedDB, Drive에는 검증 전 데이터를 기록하지 않는다.
+  const partialDriveFiles=new Map();
+  let driveListEpoch=0,listingStandard=false;
+  function discardDrivePart(id){
+    const part=partialDriveFiles.get(id);
+    if(part)clearTimeout(part.timer);
+    partialDriveFiles.delete(id);
+  }
+  function clearDriveParts(){
+    driveListEpoch++;
+    for(const id of partialDriveFiles.keys())discardDrivePart(id);
+  }
+  function keepDrivePart(part){
+    // 전송이 끊겼을 때는 실제로 받은 부분만 보존한다.
+    if(part.offset<part.bytes.length)part.bytes=part.bytes.slice(0,part.offset);
+    discardDrivePart(part.id);
+    if(partialDriveFiles.size>=2)discardDrivePart(partialDriveFiles.keys().next().value);
+    part.timer=setTimeout(()=>discardDrivePart(part.id),60*60*1000);
+    part.timer?.unref?.();
+    partialDriveFiles.set(part.id,part);
+  }
+  // 일부 오래된 파일은 SHA-256을 제공하지 않는다. 이때만 Drive의 전송 오류 확인용
+  // md5Checksum과 비교한다. 전체 파일을 한 번 더 복제하지 않고 끝 블록만 패딩한다.
+  async function driveTransferMd5(bytes){
+    const k=Array.from({length:64},(_,i)=>Math.floor(Math.abs(Math.sin(i+1))*4294967296)|0);
+    const shifts=[7,12,17,22,5,9,14,20,4,11,16,23,6,10,15,21];
+    const n=bytes.length,end=n-n%64,tail=new Uint8Array(n-end<56?64:128);
+    tail.set(bytes.subarray(end));tail[n-end]=128;
+    const last=new DataView(tail.buffer),src=new DataView(bytes.buffer,bytes.byteOffset,n);
+    last.setUint32(tail.length-8,n*8,true);
+    last.setUint32(tail.length-4,Math.floor(n/536870912),true);
+    let h0=0x67452301,h1=0xefcdab89,h2=0x98badcfe,h3=0x10325476;
+    for(let pos=0;pos<end+tail.length;pos+=64){
+      if(pos&&pos%(4*1024*1024)===0)await new Promise(resolve=>setTimeout(resolve,0));
+      const data=pos<end?src:last,base=pos<end?pos:pos-end;
+      let a=h0,b=h1,c=h2,d=h3;
+      for(let i=0;i<64;i++){
+        const f=i<16?(b&c|~b&d):i<32?(d&b|~d&c):i<48?(b^c^d):(c^(b|~d));
+        const j=(i<16?i:i<32?5*i+1:i<48?3*i+5:7*i)&15;
+        const v=(a+f+k[i]+data.getInt32(base+j*4,true))|0;
+        const s=shifts[(i>>4)*4+i%4];
+        a=d;d=c;c=b;b=(b+((v<<s)|(v>>>(32-s))))|0;
+      }
+      h0=(h0+a)|0;h1=(h1+b)|0;h2=(h2+c)|0;h3=(h3+d)|0;
+    }
+    const out=new Uint8Array(16),view=new DataView(out.buffer);
+    [h0,h1,h2,h3].forEach((v,i)=>view.setInt32(i*4,v,true));
+    return Array.from(out,b=>b.toString(16).padStart(2,'0')).join('');
+  }
+  async function checkDrivePartVersion(part){
+    const query=new URLSearchParams({fields:'id,version,size,md5Checksum,sha256Checksum'});
+    const f=await (await driveFetch(DRIVE_API+'/'+encodeURIComponent(part.id)+'?'+query)).json();
+    if(f.id!==part.id||rgDriveFileStamp(f)!==part.stamp)
+      throw new Error('이어받는 동안 Drive 파일이 바뀌었어. 목록을 다시 열어줘.');
+    return f.sha256Checksum||'';
+  }
+  async function readStandardDriveText(file){
+    const id=file.id,total=Number(file.size),stamp=rgDriveFileStamp(file),epoch=driveListEpoch;
+    const saved=partialDriveFiles.get(id);
+    discardDrivePart(id);
+    const part=saved?.stamp===stamp?saved:{id,stamp,offset:0,bytes:null,joined:false};
+    const url=DRIVE_API+'/'+encodeURIComponent(id)+'?alt=media';
+    const checkActive=()=>{if(epoch!==driveListEpoch)throw new Error('Drive 설정이 변경되어 불러오기를 중단했어.');};
+    let lastReport=0;
+    for(let attempt=0;;attempt++){
+      try{
+        checkActive();
+        if(part.offset<total){
+          const from=part.offset;
+          if(from){
+            await checkDrivePartVersion(part);
+            checkActive();
+            setStatus('Drive 백업 이어받는 중… '+formatBytes(from)+' / '+formatBytes(total),'loading');
+          }
+          const res=await driveFetch(url,from?{headers:{Range:'bytes='+from+'-'}}:{});
+          const reader=res.body?.getReader?.();
+          let complete=false;
+          try{
+            checkActive();
+            if(res.status===206){
+              // 일부 브라우저에서는 Content-Range가 노출되지 않는다. 합친 결과의 체크섬은 항상 대조한다.
+              const range=res.headers?.get('Content-Range');
+              if(!from||(range&&range!=='bytes '+from+'-'+(total-1)+'/'+total))
+                throw new Error('Drive 이어받기 범위가 맞지 않아 중단했어.');
+              part.joined=true;
+            }else if(res.status===200){
+              // 서버가 Range를 무시한 경우: 앞부분을 붙이지 않고 새 응답으로 교체한다.
+              part.offset=0;
+              part.joined=!!from;
+            }else throw new Error('예상하지 못한 Drive 다운로드 응답이야.');
+            const add=chunk=>{
+              checkActive();
+              if(part.offset+chunk.byteLength>total)throw new Error('Drive 백업 크기가 달라져 중단했어.');
+              if(!part.offset&&chunk.byteLength===total)part.bytes=chunk;
+              else{
+                if(!part.bytes||part.bytes.byteLength!==total){
+                  const buf=new Uint8Array(total);
+                  if(part.offset)buf.set(part.bytes);
+                  part.bytes=buf;
+                }
+                part.bytes.set(chunk,part.offset);
+              }
+              part.offset+=chunk.byteLength;
+              if(total>1024*1024&&Date.now()-lastReport>300){
+                lastReport=Date.now();
+                setStatus((from?'Drive 백업 이어받는 중… ':'Drive 백업 받는 중… ')+formatBytes(part.offset)+' / '+formatBytes(total),'loading');
+              }
+            };
+            if(reader){
+              for(;;){
+                const {done,value}=await reader.read();
+                if(done)break;
+                add(value);
+              }
+            }else add(new Uint8Array(await res.arrayBuffer()));
+            complete=true;
+          }finally{
+            if(reader){
+              if(!complete)try{await reader.cancel();}catch(_){}
+              reader.releaseLock?.();
+            }
+          }
+          if(part.offset!==total)throw new TypeError('Drive download stream ended early');
+        }
+        if(part.joined){
+          const expected=await checkDrivePartVersion(part);
+          checkActive();
+          let valid;
+          if(expected&&globalThis.crypto?.subtle){
+            const hash=await crypto.subtle.digest('SHA-256',part.bytes);
+            const hex=Array.from(new Uint8Array(hash),b=>b.toString(16).padStart(2,'0')).join('');
+            valid=hex===expected.toLowerCase();
+          }else valid=(await driveTransferMd5(part.bytes))===file.md5Checksum.toLowerCase();
+          if(!valid)throw new Error('이어받은 Drive 백업의 체크섬이 일치하지 않아 중단했어.');
+        }
+        checkActive();
+        return new TextDecoder('utf-8',{fatal:true}).decode(part.bytes);
+      }catch(e){
+        checkActive();
+        const retry=rgIsNetError(e)||e?.name==='AbortError'||e?.status===408||e?.status===429||(e?.status>=500&&e.status<600);
+        if(part.offset===total)part.joined=true;
+        if(retry&&attempt<2){
+          await new Promise(resolve=>setTimeout(resolve,attempt?2000:750));
+          continue;
+        }
+        if(part.offset&&(retry||e?.status===401||e?.status===403)){
+          keepDrivePart(part);
+          const error=new Error((e.message||e)+' · '+formatBytes(part.offset)+' 받음. 이 창에서 1시간 안에 연결을 확인하고 다시 불러와줘.');
+          error.status=e.status;
+          throw error;
+        }
+        throw e;
+      }
+    }
+  }
+
+  // 목록에서만 사용한다. 이전과 같은 총 16 MiB 한도에서 단일 파일은 두 자리의 용량을 쓸 수 있다.
   const driveListingCache=new Map();
-  async function readListedDriveFile(file){
+  async function readListedDriveFile(file,standard=false,single=false){
     const stamp=rgDriveFileStamp(file);
     const cached=driveListingCache.get(file.id);
     if(stamp&&cached?.stamp===stamp)return JSON.parse(cached.text);
     driveListingCache.delete(file.id);
-    return await readDriveFile(file.id,text=>{
-      if(!stamp||!(Number(file.size)>0&&Number(file.size)<=8*1024*1024)||text.length>8*1024*1024)return;
-      if(driveListingCache.size>=2)driveListingCache.delete(driveListingCache.keys().next().value);
-      driveListingCache.set(file.id,{stamp,text});
-    });
+    const remember=text=>{
+      const limit=(standard&&single?16:8)*1024*1024;
+      const size=Number(file.size);
+      if(!stamp||!(size>0&&size<=limit)||text.length>limit)return;
+      let used=size;
+      for(const entry of driveListingCache.values())used+=entry.size;
+      for(const [id,entry] of driveListingCache){
+        if(driveListingCache.size<2&&used<=16*1024*1024)break;
+        driveListingCache.delete(id);
+        used-=entry.size;
+      }
+      driveListingCache.set(file.id,{stamp,text,size});
+    };
+    if(standard&&stamp&&Number.isSafeInteger(Number(file.size))&&Number(file.size)>0){
+      const text=await readStandardDriveText(file);
+      const data=rgParseDriveJson(text);
+      remember(text);
+      return data;
+    }
+    return await readDriveFile(file.id,remember);
   }
   async function readDriveFile(fileId,onVerified){
     const res=await driveFetch(`${DRIVE_API}/${fileId}?alt=media`);
@@ -4246,15 +4425,18 @@
     catch(e){if(rgIsTransientOrAuthError(e))throw e;}
     const files=combined?combined.filter(f=>f.name===primary):await listFiles(primary,lora?'LoRA v2':'Drive');
     const legacy=combined?combined.filter(f=>f.name===appFileName()):lora?await listFiles(appFileName(),'구형 v1'):[];
+    if(!lora&&!warnings.length)for(const [id,part] of partialDriveFiles){
+      if(!files.some(f=>f.id===id&&rgDriveFileStamp(f)===part.stamp))discardDrivePart(id);
+    }
     const pair=files.length===2&&files.every(f=>Number(f.size)<=8*1024*1024)
-      ?await Promise.allSettled(files.map(f=>readListedDriveFile(f))):null;
+      ?await Promise.allSettled(files.map(f=>readListedDriveFile(f,!lora))):null;
     if(!files.length&&!warnings.length&&legacy.length===1)return await renderSingleFileSlots(legacy[0],'구형 v1',rev);
     const seen=[],groups=[];
     let extra=0,covered=[],spare=null;
     for(const [i,file] of files.entries()){
       try{
         if(pair&&pair[i].status==='rejected')throw pair[i].reason;
-        const data=pair?pair[i].value:await readListedDriveFile(file);
+        const data=pair?pair[i].value:await readListedDriveFile(file,!lora,files.length===1);
         if(!Array.isArray(data?.slots)||!data.slots.length)throw new Error('슬롯 목록이 없거나 비어 있어.');
         const slots=data.slots.filter(s=>s&&typeof s==='object'&&!Array.isArray(s)&&(!lora||Array.isArray(s.state?.cards||s.cards)));
         if(!slots.length)throw new Error('읽을 수 있는 슬롯이 없어.');
@@ -4266,12 +4448,13 @@
         if(redundant)continue;
         const unique=slots.filter(s=>!seen.some(other=>other.savedAt===s.savedAt&&rgJsonEqual(s,other)));
         if(!unique.length)continue;
-        const label=seen.length?'다른 저장본 '+(++extra):'';
+        const label=seen.length?'다른 저장본 '+(++extra):(!lora&&i>0?'이전 저장본':'');
         groups.push({slots:unique,label});
         seen.push(...unique);
       }catch(e){
         const reason=e instanceof SyntaxError||e.rgSlotCorrupt?'파일 형식이 손상됐어.':(e.message||e);
         warnings.push((lora?'LoRA v2':'Drive')+' 파일 읽기 실패: '+reason);
+        if(!lora&&!pair&&e?.status===401)break;
       }
     }
     list.innerHTML='';
@@ -4290,6 +4473,9 @@
   }
   async function listDriveSlots(){
     const listStartRev=readCurrentAppRev();
+    const standard=!isLoRALabApp()&&!isResultGalleryApp();
+    if(standard&&listingStandard)return;
+    if(standard)listingStandard=true;
     try{
       setStatus('Drive에서 슬롯 읽는 중...','loading');
       q('#drive-slot-list').innerHTML='';
@@ -4299,6 +4485,7 @@
       if(!file){setStatus('아직 Drive에 저장된 파일이 없어. 먼저 Drive에 저장을 눌러봐.','err');return;}
       await renderSingleFileSlots(file,'',listStartRev);
     }catch(e){setStatus('Drive 불러오기 실패: '+(e.message||e),'err')}
+    finally{if(standard)listingStandard=false;}
   }
 
   function bootDriveSync(){
