@@ -949,22 +949,127 @@
     const file=await (await driveFetch(DRIVE_API+'/'+encodeURIComponent(id)+'?'+params.toString())).json();
     return file.id===id?rgDriveFileStamp(file):'';
   }
-  function rgCheckpointStore(scope){
-    // Small, separate records: never touch gallery data or credentials.
-    const prefix='rg_drive_resume_v1:'+scope+':';
-    // Non-browser test harnesses may omit storage entirely.
-    if(typeof localStorage==='undefined'&&typeof document==='undefined')return {persistent:false,get:()=>null,put:()=>{}};
+  // 재개 기록은 갤러리/썸네일 DB와 독립적이다. 구형 키 전체를 유지해 v2 파일별 범위와 v3 범위를 구분한다.
+  async function rgCheckpointStore(){
+    const root='rg_drive_resume_v1:',v3Prefix=root+'v3:'+rgV3IndexName()+':';
+    const storeName='checkpoints',rows=new Map(),legacy=new Map();
+    let prefix;
+    const db=await new Promise((resolve,reject)=>{
+      let blocked=false;
+      const req=indexedDB.open('resultGallery.driveResume.db',1);
+      req.onupgradeneeded=()=>{
+        if(blocked){req.transaction.abort();return;}
+        req.result.createObjectStore(storeName,{keyPath:'key'});
+      };
+      req.onblocked=()=>{blocked=true;reject(new Error('재개 정보 DB가 다른 창에서 사용 중이야. 다른 창을 닫고 다시 시도해줘.'));};
+      req.onerror=()=>reject(req.error);
+      req.onsuccess=()=>{
+        const conn=req.result;
+        if(blocked){conn.close();return;}
+        conn.onversionchange=()=>conn.close();
+        resolve(conn);
+      };
+    });
+    // 요청 성공만으로는 커밋이 보장되지 않는다. 이전 저장소에서 옮길 때만 strict를 사용한다.
+    function write(run,moving=false){
+      return new Promise((resolve,reject)=>{
+        const tx=db.transaction(storeName,'readwrite',moving?{durability:'strict'}:undefined);
+        let failure;
+        tx.oncomplete=()=>resolve();
+        tx.onabort=()=>reject(failure||tx.error||new Error('재개 정보 기록 취소'));
+        const guard=fn=>()=>{try{fn();}catch(e){failure=e;tx.abort();}};
+        guard(()=>run(tx.objectStore(storeName),guard))();
+      });
+    }
+    function parse(raw){
+      if(!raw)return null;
+      try{
+        const d=JSON.parse(raw);
+        if(d&&typeof d.id==='string'&&d.id&&typeof d.sig==='string'&&d.sig&&typeof d.stamp==='string'&&d.stamp)return d;
+      }catch(_){}
+      return null;
+    }
+    try{
+      // 구버전에서 용량을 거의 다 쓴 경우에도 로컬 카드 저장 전에 공간을 돌려준다.
+      for(let i=0,n=localStorage.length;i<n;i++){
+        const key=localStorage.key(i);
+        if(!key?.startsWith(root))continue;
+        const suffix=key.slice(root.length);
+        if(suffix.startsWith('v3:')?!key.startsWith(v3Prefix):!/^[-\w]+:./s.test(suffix))continue;
+        const raw=localStorage.getItem(key);
+        if(parse(raw))legacy.set(key,raw);
+      }
+      await write((store,guard)=>{
+        const req=store.getAll();
+        req.onsuccess=guard(()=>{
+          for(const {key,raw} of req.result)rows.set(key,raw);
+          for(const [key,raw] of legacy){
+            if(rows.has(key))continue;
+            store.add({key,raw});
+            rows.set(key,raw);
+          }
+        });
+      },legacy.size>0);
+      // DB 커밋 도중 다른 탭에서 바뀐 값이나 기존 DB와 다른 값은 그대로 둔다.
+      let moved=0;
+      for(const [key,raw] of legacy){
+        if(rows.get(key)!==raw)continue;
+        if(localStorage.getItem(key)===raw)localStorage.removeItem(key);
+        legacy.delete(key);
+        if(++moved%512===0)await new Promise(resolve=>setTimeout(resolve,0));
+      }
+    }catch(e){db.close();throw new Error('재개 정보를 준비하지 못했어. 기존 데이터는 지우지 말고 다시 시도해줘: '+e.message);}
     return {
       persistent:true,
-      get(cardId){
-        let raw;
-        try{raw=localStorage.getItem(prefix+cardId);}catch(e){throw new Error('비교 재개 정보를 읽을 수 없어 저장을 중단했어: '+e.message);}
-        try{return raw?JSON.parse(raw):null;}catch{return null;}
+      select(v2Id){prefix=v2Id?root+v2Id+':':v3Prefix;},
+      get(cardId,existing){
+        const key=prefix+cardId,d=parse(rows.get(key));
+        if(!legacy.has(key))return d;
+        // 드물게 두 저장소에 다른 값이 남은 경우 현재 Drive 스탬프와 일치하는 쪽을 우선한다.
+        if(d&&existing.stamps?.get(d.id)===d.stamp)return d;
+        return parse(legacy.get(key))||d;
       },
-      put(cardId,entry){
-        try{localStorage.setItem(prefix+cardId,JSON.stringify(entry));}
-        catch(e){throw new Error('완료한 비교의 재개 정보를 저장하지 못했어. 기존 데이터는 지우지 말고 이 오류를 전달해줘: '+e.message);}
-      }
+      async put(cardId,entry){
+        const key=prefix+cardId,raw=JSON.stringify(entry);
+        try{await write(store=>store.put({key,raw}));}
+        catch(e){throw new Error('비교 재개 정보를 기록하지 못했어. 기존 데이터는 지우지 말고 다시 시도해줘: '+e.message);}
+        rows.set(key,raw);
+      },
+      async finish(items){
+        if(!rows.size&&!legacy.size)return;
+        const saved=new Map(items.map(m=>[String(m.id),m]));
+        function covered(key,raw){
+          if(key.startsWith(prefix))return saved.has(key.slice(prefix.length));
+          // 이전 앱에서 첫 v3 저장을 마치면 v2 파일 ID로 된 재개 기록이 남을 수 있다.
+          // 다른 범위는 검증된 카드와 실제 Drive 파일·서명·스탬프가 전부 일치할 때만 정리한다.
+          if(prefix!==v3Prefix||!key.startsWith(root))return false;
+          const match=/^[-\w]+:(.+)$/s.exec(key.slice(root.length));
+          const m=match&&saved.get(match[1]),d=m&&parse(raw);
+          return !!(d&&d.itemId===m.id&&d.id===m.imageFileId&&d.sig===m.imageSig&&d.stamp===m.imageStamp);
+        }
+        // 읽기와 삭제를 같은 트랜잭션에 묶어 도중에 새로 기록된 다른 작업의 값은 보존한다.
+        await write((store,guard)=>{
+          const req=store.getAll();
+          req.onsuccess=guard(()=>{
+            // getAll()의 기본 키 순서에서 연속으로 확인된 구간만 한 번에 삭제한다.
+            let first=null,last=null;
+            function flush(){
+              if(first!==null)store.delete(first===last?first:IDBKeyRange.bound(first,last));
+              first=null;
+            }
+            for(const {key,raw} of req.result){
+              if(!rows.has(key)||rows.get(key)!==raw||!covered(key,raw)){flush();continue;}
+              if(first===null)first=key;
+              last=key;
+            }
+            flush();
+          });
+        });
+        for(const [key,raw] of legacy){
+          if(covered(key,raw)&&localStorage.getItem(key)===raw)localStorage.removeItem(key);
+        }
+      },
+      close(){db.close();}
     };
   }
 
@@ -2400,7 +2505,7 @@
     rgDriveUploading=true;
     try{window.rgDriveSaveBusy=true;}catch(_){}
     rgDriveDiag('drive.save.start',{cards:Array.isArray(state?.items)?state.items.length:0});
-    let mainWriteStarted=false,slotWriteStarted=false,createdSlotId='',observedId='',commit;
+    let mainWriteStarted=false,slotWriteStarted=false,createdSlotId='',observedId='',commit,checkpoint;
     const trackingWindow=typeof window!=='undefined'?window:null;
     let previousProgress,trackingProgress,previousStorageProgress,storageProgress;
     rgNetStats={retries:0,lastRetry:'',lastFailed:''};
@@ -2441,6 +2546,7 @@
           }
         }
       }
+      checkpoint=await rgCheckpointStore();
       if(typeof saveResultGalleryToIndexedDBNow==='function')await saveResultGalleryToIndexedDBNow();
       else if(typeof save==='function')save();
       // 로컬 저장 진행 연결은 여기서 해제한다. 저장 도중 다른 편집으로 로컬 저장이 다시 돌아도 Drive 단계 기록을 덮지 않게.
@@ -2564,7 +2670,7 @@
       setStatus('기존 Drive 이미지 파일 확인 중...','loading');
       rgRecordSaveStage('Drive 파일 목록 확인',0,items.length);
       const existing=listedImages||await rgNetRetry('Drive 이미지 파일 목록',()=>rgExistingImageIds());
-      const checkpoint=rgCheckpointStore(v2File?v2File.id:'v3:'+rgV3IndexName());
+      checkpoint.select(v2File?.id);
       const claimedIds=new Set();
       const refFileOwners=new Map();
       const markOwner=(fid,cid)=>{
@@ -2576,7 +2682,7 @@
       for(const p of prevRef.values())markOwner(p.imageFileId,p.id);
       const preCheckpoints=new Map();
       for(const it of items){
-        const d=checkpoint.get(it.meta.id);
+        const d=checkpoint.get(it.meta.id,existing);
         if(d){preCheckpoints.set(it.meta.id,d);markOwner(d.id,it.meta.id);}
       }
       const rgImgOwnerProof=async(cardId,fileId,stamp,sig,fmtVer)=>{
@@ -2623,7 +2729,7 @@
         let reusable=prev&&prev.imageFileId&&existing.has(prev.imageFileId)&&hasVerifiedStamp&&hasVerifiedFormat&&prevExclusive&&prevOwnerOk&&prevNameOk&&(sameRevision||prev.imageSig===sig);
         if(reusable)claimedIds.add(prev.imageFileId);
         let reuseId=reusable?prev.imageFileId:'',reuseStamp=reusable?curImgStamp:'',reuseProof=reusable?expectedPrevProof:'';
-        const done=!reusable?(preCheckpoints.has(meta.id)?preCheckpoints.get(meta.id):checkpoint.get(meta.id)):null;
+        const done=!reusable?preCheckpoints.get(meta.id):null;
         const doneExclusive=!!(done?.id&&isExclusiveOwner(done.id,meta.id)&&!claimedIds.has(done.id));
         const doneStampMatch=!!(done&&done.sig===sig&&done.stamp&&existing.has(done.id)&&existing.stamps?.get?.(done.id)===done.stamp&&!(done.id===prev?.imageFileId&&prev.imageStamp&&!hasVerifiedStamp));
         const doneHasFormat=Number(done?.fmtVer)>=fmtVer;
@@ -2672,7 +2778,7 @@
               const verifiedProof=await rgImgOwnerProof(meta.id,cand.id,afterStamp,sig,fmtVer);
               reuseProof=verifiedProof;
               if(cand.fromCheckpoint)resumed++;else migrated++;
-              checkpoint.put(meta.id,{id:reuseId,sig,stamp:afterStamp,fmtVer,itemId:meta.id,ownerProof:verifiedProof});checkpointed++;break;
+              await checkpoint.put(meta.id,{id:reuseId,sig,stamp:afterStamp,fmtVer,itemId:meta.id,ownerProof:verifiedProof});checkpointed++;break;
             }
           }
         }
@@ -2715,7 +2821,7 @@
           if(checkpoint.persistent&&!stamp)throw new Error('업로드는 완료됐지만 파일 변경 검증 정보를 받지 못했어. 기존 메인 백업은 유지돼.');
           const uploadProof=stamp?await rgImgOwnerProof(meta.id,written.id,stamp,sig,fmtVer):'';
           if(uploadProof)meta.rgImageOwnerProof=uploadProof;
-          if(stamp){checkpoint.put(meta.id,{id:written.id,sig,stamp,fmtVer,itemId:meta.id,ownerProof:uploadProof});checkpointed++;}
+          if(stamp){await checkpoint.put(meta.id,{id:written.id,sig,stamp,fmtVer,itemId:meta.id,ownerProof:uploadProof});checkpointed++;}
         }
         mainItems[index]=meta;idx++;progress();
       }
@@ -2882,6 +2988,8 @@
           if(curOldSt===observedStamp&&!(await rgIsSlotIdReferenced(oldSlotId)))await driveFetch(DRIVE_API+'/'+encodeURIComponent(oldSlotId),{method:'DELETE'});
         }catch(_){}
       }
+      if(backupSavedOk)try{await checkpoint.finish(mainItems);}
+      catch(_){backupNote+='\n저장은 완료됐지만 재개 정보 정리에 실패했어. 다음 저장 때 다시 정리할게.';}
       const kept=RG_V3_SLOTS.filter(L=>newIndex.slots[L]).map(L=>L+'(세대 '+newIndex.slots[L].generation+')').join(' · ');
       setStatus('Drive 저장 완료!\n슬롯 '+target+' · 세대 '+generation+' · '+rgFormatSavedAt(savedAt)+' · 카드 '+mainItems.length+'장 · '+formatBytes(slotBlob.size)+'\n보관 중인 슬롯: '+kept+'\n새 이미지 파일 '+uploaded+' · 기존 재사용 '+skipped+'\n저장된 해시 재사용 '+cached+'카드 · 전체 해시 계산 '+rehashedCards+'카드\n중단 전 작업 재사용 '+resumed+'카드\n검증 OK'+(migrated?' · 기존 형식 내용 비교 '+migrated+'개':'')+(v2File?'\n구형 v2 백업은 그대로 보존했어.':'')+backupNote,'ok');
       safeToast('☁️ Drive 저장 완료 · 슬롯 '+target+' (세대 '+generation+')'+(rgNetStats&&rgNetStats.retries?' · 네트워크 재시도 '+rgNetStats.retries+'회':''));
@@ -2901,6 +3009,7 @@
       }catch(_){}
       setStatus((mainWriteStarted?'Drive 색인 저장 결과를 확인하지 못했어. 백업 목록을 다시 확인해줘.':slotWriteStarted?'Drive 저장을 중단했어. 백업 색인은 바꾸지 않았어. 쓰던 가장 오래된 슬롯은 다음 저장 때 다시 써.':'Drive 저장을 중단했어. 기존 백업은 변경하지 않았어.')+'\n'+(e.message||e)+'\n기존 이미지 파일과 로컬 데이터는 삭제하지 않았어. 완료한 작업의 재개 정보가 있으면 재연결 후 다시 저장할 때 재사용해.','err');
     }finally{
+      checkpoint?.close();
       if(commit)await commit.release();
       if(trackingProgress&&trackingWindow.onResultGalleryTrackingProgress===trackingProgress)trackingWindow.onResultGalleryTrackingProgress=previousProgress;
       if(storageProgress&&trackingWindow.onResultGalleryStorageProgress===storageProgress)trackingWindow.onResultGalleryStorageProgress=previousStorageProgress;
