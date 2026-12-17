@@ -1171,6 +1171,7 @@ async function idbGetAllItems(){const db=await openResultGalleryDB();try{const t
 const RG_TRACKING_VERSION=1;
 const RG_EMPTY_HASH='e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
 let rgTrackedImages=new WeakMap(),rgTrackedCards=new WeakMap(),rgKnownHashSources=new Map();
+let lbCheckedInline=new WeakMap();
 let rgTrackingStats={hashedImages:0,changedCards:0,ready:false};
 function rgNormHash(hash){return typeof hash==='string'&&/^[a-fA-F0-9]{64}$/.test(hash)?hash.toLowerCase():'';}
 function rgValidHash(hash){return !!rgNormHash(hash);}
@@ -1252,12 +1253,15 @@ function getResultGalleryImageTracking(card){
   return {version:RG_TRACKING_VERSION,revision:tracked.revision,signature:tracked.signature};
 }
 function rgAdoptLocalImageTracking(items){
+  lbCheckedInline=new WeakMap();
   // 이 진입점은 IndexedDB에서 정상적으로 읽은 로컬 레코드에만 사용한다.
   rgTrackedImages=new WeakMap();rgTrackedCards=new WeakMap();rgKnownHashSources=new Map();
   for(const card of items){
     for(const image of rgImageList(card)){
       const rh=rgNormHash(image.rgThumbHash),tk=rgNormHash(image.thumbKey);
-      if(rgHasAnyThumb(image.thumb)&&!rgHasUnresolvedHashConflict(image)&&image.rgThumbHashVersion===RG_TRACKING_VERSION&&rh&&(!rgHasRawHash(image.thumbKey)||tk===rh)){
+      if(!rgHasAnyThumb(image.thumb)||rgHasUnresolvedHashConflict(image))continue;
+      lbCheckedInline.set(image,image.thumb);
+      if(image.rgThumbHashVersion===RG_TRACKING_VERSION&&rh&&(!rgHasRawHash(image.thumbKey)||tk===rh)){
         rgTrackedImages.set(image,{thumb:image.thumb,hash:rh,validInline:true});rgKnownHashSources.set(rh,image.thumb);
       }
     }
@@ -1310,6 +1314,7 @@ async function rgPrepareImageTracking(items){
             if((image.thumb||'')!==thumb)continue;
             rgTrackedImages.set(image,{thumb,hash});rgKnownHashSources.set(hash,thumb);
           }
+          if(thumb&&image.thumb===thumb)lbCheckedInline.set(image,thumb);
           if(thumb||hash){image.rgThumbHash=hash;image.rgThumbHashVersion=RG_TRACKING_VERSION;} // 주소만 있는 이미지도 해시 유지
           else{
             const rh=rgNormHash(image.rgThumbHash);
@@ -2029,6 +2034,7 @@ function rgThumbEvict(items,verifiedKeys){
     if(hasRaw(image.rgThumbHash)&&image.rgThumbHash!==h)image.rgThumbHash=h;
     image.thumbKey=h;
     delete image.thumb;
+    lbCheckedInline.delete(image);
     rgTrackedImages.delete(image);           // 추적 캐시가 썸네일 글자를 붙잡지 않게
     if(rgKnownHashSources.has(h))rgKnownHashSources.delete(h);
     n++;
@@ -2228,15 +2234,52 @@ function rgDataUrlToBlob(d){
 }
 const rgThumbUrls=new Map(), rgThumbUrlJobs=new Map(), rgThumbUrlAt=new Map();
 const RG_THUMB_URL_MAX=1200, RG_THUMB_URL_GRACE_MS=5000;
+// 새 주소마다 DOM을 훑지 않는다. 첫 묶음은 짧게 기다리고 연속 스크롤 중에는 간격을 둔다.
+let rgThumbSweepTimer=null,rgThumbSweepIdle=null,rgThumbSweepDue=0,rgThumbSweepAfter=0;
+function rgCancelThumbSweep(){
+  if(rgThumbSweepTimer!==null)clearTimeout(rgThumbSweepTimer);
+  if(rgThumbSweepIdle!==null)cancelIdleCallback(rgThumbSweepIdle);
+  rgThumbSweepTimer=rgThumbSweepIdle=null;
+}
+function rgScheduleThumbSweep(delay=250){
+  if(rgThumbSweepIdle!==null)return;
+  const now=performance.now(),due=Math.max(now+delay,rgThumbSweepAfter);
+  if(rgThumbSweepTimer!==null){
+    if(rgThumbSweepDue<=due)return;
+    clearTimeout(rgThumbSweepTimer);
+  }
+  rgThumbSweepDue=due;
+  const run=()=>{
+    rgThumbSweepIdle=null;
+    if(rgThumbUrls.size<RG_THUMB_URL_MAX)return;
+    rgThumbSweepAfter=performance.now()+2000;
+    rgRevokeUnusedThumbUrls();
+  };
+  rgThumbSweepTimer=setTimeout(()=>{
+    rgThumbSweepTimer=null;
+    if(typeof requestIdleCallback==='function'&&typeof cancelIdleCallback==='function'){
+      rgThumbSweepIdle=requestIdleCallback(run,{timeout:750});
+    }else run();
+  },Math.ceil(due-now));
+}
 function rgRevokeUnusedThumbUrls(keepKey,forceAll=false){
+  if(forceAll)rgCancelThumbSweep();
   const active=new Set();
   const nowTs=Date.now();
   try{document.querySelectorAll('img').forEach(im=>{if(im.src&&im.src.startsWith('blob:'))active.add(im.src);});}catch(_){}
+  let wait=0;
   for(const [k,u] of rgThumbUrls.entries()){
-    if(k===keepKey)continue;
-    if(!forceAll&&(nowTs-(rgThumbUrlAt.get(k)||0))<RG_THUMB_URL_GRACE_MS)continue;
-    if(!active.has(u)){try{URL.revokeObjectURL(u);}catch(_){}rgThumbUrls.delete(k);rgThumbUrlAt.delete(k);}
+    if(k===keepKey||active.has(u))continue;
+    const age=nowTs-(rgThumbUrlAt.get(k)||0);
+    if(!forceAll&&age<RG_THUMB_URL_GRACE_MS){
+      wait=Math.max(wait,RG_THUMB_URL_GRACE_MS-Math.max(0,age));
+      continue;
+    }
+    try{URL.revokeObjectURL(u);}catch(_){}
+    rgThumbUrls.delete(k);rgThumbUrlAt.delete(k);
   }
+  // 실제로 쓰이지 않는 주소가 유예 중일 때만 마지막 만료 시각에 한 번 더 확인한다.
+  if(wait&&rgThumbUrls.size>=RG_THUMB_URL_MAX)rgScheduleThumbSweep(wait);
 }
 function rgThumbUrl(key){ // thumbKey → Blob 주소. 같은 열쇠는 한 번만 만든다.
   if(rgThumbUrls.has(key)){
@@ -2247,10 +2290,10 @@ function rgThumbUrl(key){ // thumbKey → Blob 주소. 같은 열쇠는 한 번�
   const job=(async()=>{
     const d=await rgThumbData(key);
     if(!d)return '';
-    if(rgThumbUrls.size>=RG_THUMB_URL_MAX)rgRevokeUnusedThumbUrls(key,false);
     const url=URL.createObjectURL(rgDataUrlToBlob(d));
     rgThumbUrls.set(key,url);
     rgThumbUrlAt.set(key,Date.now());
+    if(rgThumbUrls.size>=RG_THUMB_URL_MAX)rgScheduleThumbSweep();
     return url;
   })().catch(e=>{console.warn('썸네일 저장소 읽기 실패',e);return '';}).finally(()=>rgThumbUrlJobs.delete(key));
   rgThumbUrlJobs.set(key,job);return job;
@@ -2342,7 +2385,7 @@ async function rgThumbAbsorber(opts={}){
         batch.forEach(r=>verified.add(r.h));
         records=[];
       }
-      if(out)for(const img of evict)if(img.thumbKey&&verified.has(img.thumbKey))delete img.thumb;
+      if(out)for(const img of evict)if(img.thumbKey&&verified.has(img.thumbKey)){delete img.thumb;lbCheckedInline.delete(img);}
       evict=[];
     }catch(e){enabled=false;records=[];evict=[];rgThumbKeys=null;console.warn('썸네일 저장소 기록 실패 · 불러온 썸네일은 카드에 그대로 둠',e);cleanupDiag('thumbs.write.error',{error:String(e&&e.message||e)});}
   };
@@ -3858,6 +3901,7 @@ function rgStartCard(im,item,viewerSrc){
     if(src&&src.startsWith('blob:')&&rgThumbUrls.get(key)===src){
       rgThumbUrls.delete(key);rgThumbUrlAt.delete(key);
       rgThumbUrls.set(src,src);rgThumbUrlAt.set(src,Date.now());
+      if(rgThumbUrls.size>=RG_THUMB_URL_MAX)rgScheduleThumbSweep();
     }
     im.removeAttribute('src');
     const b=r.button=document.createElement('button');
@@ -3959,7 +4003,7 @@ function bindCardEl(cardEl){
   if(thumb)thumb.onclick=e=>{
     if(selectMode)return;
     e.stopPropagation();
-    state.selectedId=cardEl.dataset.id; saveUiState(); openLightbox();
+    state.selectedId=cardEl.dataset.id; saveUiState(); openLightbox(cardEl);
   };
 }
 function appendListChunk(){
@@ -4014,8 +4058,8 @@ function captureListPosition(changedIds){
   }
   return {anchor,top,x:window.scrollX,y:window.scrollY,cards,changedIds};
 }
-function restoreListPosition(pos){
-  const anchor=pos.anchor&&[...document.querySelectorAll('#list .card')].find(el=>el.dataset.id===pos.anchor);
+function restoreListPosition(pos,origin){
+  const anchor=origin||(pos.anchor&&[...document.querySelectorAll('#list .card')].find(el=>el.dataset.id===pos.anchor));
   const root=document.documentElement,previous=root.style.overflowAnchor;
   root.style.overflowAnchor='none';
   let frame=0,tries=0,stable=0,done=false;
@@ -4269,6 +4313,7 @@ function promoteSub(it,idx){
   it.fileName=s.fileName; it.size=s.size; it.fileHash=s.fileHash; it.meta=s.meta;
   if(titleWasFileName&&s.fileName)it.title=s.fileName;
   it.subs[idx]=old;
+  lbCheckedInline.delete(it);
   it.updatedAt=Date.now();
 }
 /* ── 작가 태그 파서 ──
@@ -5925,7 +5970,7 @@ async function importData(file,initialRev){
 let lightboxItemId=null;
 let lightboxTouchX=0, lightboxTouchY=0;
 let lbPlaylist=[];
-let lbPendingOrigin=null;
+let lbOrigin=null;
 let lbPos=-1;
 let lbTimer=null;
 let lbPlaying=false;
@@ -5934,13 +5979,46 @@ let lbPromptResume=false;
 
 function lbIsMobile(){try{return window.matchMedia(LB_MOBILE_MQ).matches}catch(_){return false}}
 /* 재생목록 엔트리: {id, sub}. sub=-1 이면 대표, 0 이상이면 subs[sub] 보조 이미지 */
-function buildLbPlaylist(){
-  const out=[];
-  filtered().forEach(it=>{
-    if(rgHasThumb(it))out.push({id:it.id,sub:-1});
-    (it.subs||[]).forEach((s,i)=>{if(rgHasThumb(s))out.push({id:it.id,sub:i})});
-  });
-  return out;
+// 확대창 전용. 로컬 로드나 직전 표시에서 검사한 같은 문자열만 재사용한다.
+// 충돌·플래그·저장소 키는 매번 확인한다. 저장·복원 경로에서는 이 캐시를 읽지 않는다.
+function lbHasImage(image){
+  if(!image)return false;
+  if(!rgHasAnyThumb(image.thumb)||image.rgHashConflict||(image.thumbStripped!==undefined&&typeof image.thumbStripped!=='boolean')){
+    lbCheckedInline.delete(image);
+    return rgHasThumb(image);
+  }
+  if(lbCheckedInline.get(image)===image.thumb)return true;
+  if(!rgHasThumb(image)){lbCheckedInline.delete(image);return false;}
+  lbCheckedInline.set(image,image.thumb);
+  return true;
+}
+// 기본 순서와 원본 배열이 정확히 일치할 때만 필터·정렬 단계를 생략한다.
+function lbGalleryCards(){
+  const items=state.items;
+  if(state.sort!=='new'||activeFilterDesc().length||items.length!==listItems.length)return;
+  for(let i=0;i<items.length;i++){
+    if(items[i]!==listItems[i]||(i&&(items[i-1].createdAt||0)<(items[i].createdAt||0)))return;
+  }
+  return listItems;
+}
+let lbPreviousList=[];
+function buildLbPlaylist(cards=filtered()){
+  // 화면의 정렬·필터 결과를 사용하되 대표·보조의 유효 여부와 순서를 다시 대조한다.
+  // 열린 뷰어가 가진 배열은 건드리지 않고, 처음 달라진 곳부터 새로 만든다.
+  const prev=lbPreviousList;
+  let out=prev,n=0;
+  function add(id,sub){
+    if(out===prev&&(prev[n]?.id!==id||prev[n]?.sub!==sub))out=prev.slice(0,n);
+    if(out!==prev)out.push({id,sub});
+    n++;
+  }
+  for(const it of cards){
+    if(lbHasImage(it))add(it.id,-1);
+    const subs=it.subs||[];
+    for(let i=0;i<subs.length;i++)if(lbHasImage(subs[i]))add(it.id,i);
+  }
+  lbPreviousList=out.length===n?out:out.slice(0,n);
+  return lbPreviousList;
 }
 function lbEntryImage(e){ // 재생목록 엔트리의 이미지 객체 (대표 또는 보조)
   if(!e)return null;
@@ -6051,13 +6129,16 @@ function closeLbPrompt(resume=true){
     if(playing)lbSetPlaying(true);
   }
 }
-function openLightbox(){
+function openLightbox(origin){
   const it=current();
   if(!it||!rgHasThumb(it))return;
-  let list=buildLbPlaylist();
+  const fromGallery=origin?.dataset?.id===it.id&&state.view==='gallery';
+  if(cancelListRestore)cancelListRestore();
+  let list=buildLbPlaylist(fromGallery?lbGalleryCards():undefined);
   let pos=list.findIndex(e=>e.id===it.id&&e.sub===-1);
   if(pos<0){list=[{id:it.id,sub:-1}];pos=0;} // 필터 밖 아이템(상세에서 연 경우)은 단독 재생
-  lbPendingOrigin=rgPendingCards.get(it)?.closest('.card')||null;
+  const source=fromGallery?origin:rgPendingCards.get(it)?.closest('.card');
+  lbOrigin=source?{id:it.id,top:source.isConnected?source.getBoundingClientRect().top:null}:null;
   lbPlaylist=list;
   lbPos=pos;
   lightboxItemId=it.id;
@@ -6085,7 +6166,7 @@ function closeLightbox(doFocus=true){
   if(doFocus)lbClickShield();
   // 아이템 데이터를 안 건드렸으니 전체 재렌더 불필요 → 마지막 본 카드만 선택/스크롤
   if(doFocus)focusCardAfterLightbox(lastId);
-  lbPendingOrigin=null;
+  lbOrigin=null;
   rgResumeCardRetries();
 }
 /* 뷰어가 닫힌 직후 두 번째 클릭/탭(더블클릭·더블탭 습관)이 뷰어 자리에 있던 카드·상세 패널로
@@ -6113,7 +6194,16 @@ function focusCardAfterLightbox(id){
   // 편집 오버레이가 #detail-panel을 재사용 중이면 renderDetail만 호출해 내용 갱신
   renderDetail();
   const el=document.querySelector('#list .card[data-id="'+CSS.escape(id)+'"]');
-  if(el&&el!==lbPendingOrigin){try{el.scrollIntoView({block:'center',behavior:'smooth'})}catch(_){el.scrollIntoView()}}
+  // 같은 카드의 화면상 위치만 복원한다. 다른 카드로 넘긴 경우 기존 이동을 유지한다.
+  if(el&&id===lbOrigin?.id){
+    const top=lbOrigin.top;
+    if(top!==null&&top<innerHeight&&top+el.getBoundingClientRect().height>0){
+      if(cancelListRestore)cancelListRestore();
+      restoreListPosition({x:window.scrollX,top},el);
+    }else el.scrollIntoView({block:'nearest',behavior:'instant'});
+    return;
+  }
+  if(el){try{el.scrollIntoView({block:'center',behavior:'smooth'})}catch(_){el.scrollIntoView()}}
 }
 function stepLightbox(delta){
   if(lbPlaylist.length<2||lbPos<0)return;
