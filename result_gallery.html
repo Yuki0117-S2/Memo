@@ -66,6 +66,9 @@ header{display:flex;align-items:center;gap:10px;border-bottom:.5px solid var(--b
 /* 화면 밖 카드는 레이아웃·페인트를 건너뛴다. 높이는 마지막 실측값을 기억(auto). */
 #list .card{content-visibility:auto;contain-intrinsic-size:auto 340px}
 .gallery-view .card .thumb{cursor:zoom-in}
+.thumb:has(>.thumb-retry){position:relative}
+.thumb-retry{position:absolute;inset:0;margin:auto;width:max-content;max-width:96%;height:max-content;padding:6px 10px;border:1px solid var(--accent);border-radius:999px;color:var(--text);background:var(--bg);font:inherit;font-size:12px;cursor:pointer}
+.thumb-retry:hover{background:var(--accent);color:#fff}
 .gallery-view .card-info{padding:11px}
 .gallery-view .card-title{font-size:13px;padding-right:4px}
 
@@ -875,8 +878,7 @@ function refreshCollectionList(){
   // 필터 밖에서 다시 들어온 카드가 있으면 정렬 순서에 맞게 표시한다.
   if(retained.some((card,i)=>next[i]?.id!==card.dataset.id)){renderList();return;}
   cards.filter(card=>!ids.has(card.dataset.id)).forEach(card=>{
-    if(thumbObserver)thumbObserver.unobserve(card);
-    if(subThumbObserver)card.querySelectorAll('img.lazy-sub-thumb').forEach(im=>subThumbObserver.unobserve(im));
+    rgForgetCard(card);
     card.remove();
   });
   listItems=next;listShown=retained.length;
@@ -2255,17 +2257,21 @@ function rgThumbUrl(key){ // thumbKey → Blob 주소. 같은 열쇠는 한 번�
 }
 // <img>에 썸네일을 넣는다. 카드에 thumb가 있으면 즉시(기존과 동일), 없으면 저장소에서 비동기로.
 // 그 사이 같은 <img>에 다른 이미지를 넣으라는 요청이 오면 늦게 온 결과는 버린다.
-function rgLoadThumbInto(img,image){
+function rgLoadThumbInto(img,image,onSource){
   if(!img)return;
   const tok={};img._rgThumbTok=tok;
+  const deliver=src=>{
+    if(img._rgThumbTok!==tok)return;
+    if(onSource)onSource(src);else img.src=src;
+  };
   const isData=typeof rgIsDataUrl==='function'?rgIsDataUrl:v=>{if(typeof v!=='string')return false;let i=v.indexOf(','),n=0,p=0;if(i<13||!/^data:image\/[a-z0-9][a-z0-9.+-]*(?:;[a-z0-9.+-]+=[^;,]+)*;base64$/i.test(v.slice(0,i)))return false;while(++i<v.length){const c=v.charCodeAt(i);if(c===32||c===9||c===10||c===13)continue;n++;if(c===61){if(++p>2)return false}else if(p||!(c>=65&&c<=90||c>=97&&c<=122||c>=48&&c<=57||c===43||c===47))return false}return n>=4&&n%4===0};
-  if(!image||image.rgHashConflict){img.src='';return;}
-  if(image.thumb!=null&&image.thumb!==''){img.src=isData(image.thumb)?(typeof safeImgSrc==='function'?safeImgSrc(image.thumb):image.thumb):'';return;}
+  if(!image||image.rgHashConflict){deliver('');return;}
+  if(image.thumb!=null&&image.thumb!==''){deliver(isData(image.thumb)?(typeof safeImgSrc==='function'?safeImgSrc(image.thumb):image.thumb):'');return;}
   const normHash=typeof rgNormHash==='function'?rgNormHash:v=>typeof v==='string'&&/^[a-f0-9]{64}$/i.test(v)?v.toLowerCase():'';const hasRaw=v=>v!=null&&v!==''&&!(typeof v==='string'&&!v.trim());
   const tk=normHash(image.thumbKey),rh=normHash(image.rgThumbHash);
   const ok=tk&&!image.thumbStripped&&(!hasRaw(image.rgThumbHash)||rh===tk)&&(typeof rgHasThumb==='function'?rgHasThumb(image):typeof rgThumbKeys==='undefined'||!(rgThumbKeys instanceof Set)||rgThumbKeys.has(tk));
-  if(!ok){img.src='';return;}
-  rgThumbUrl(tk).then(u=>{if(img._rgThumbTok===tok&&u)img.src=typeof safeImgSrc==='function'?safeImgSrc(u):/^blob:/i.test(u)?u:'';});
+  if(!ok){deliver('');return;}
+  rgThumbUrl(tk).then(u=>{if(u||onSource)deliver(typeof safeImgSrc==='function'?safeImgSrc(u):/^blob:/i.test(u)?u:'');});
 }
 /* ── 4단계: 썸네일 없이도 내보내기·불러오기 ── */
 const RG_THUMB_OUT_KEY='rg_thumb_out_v1'; // 5단계에서 켜는 표시: 켜지면 저장소에 확인된 썸네일은 카드에서 뺀다
@@ -3791,15 +3797,114 @@ function observeSubThumbs(scope){
    state.items에서 thumb를 찾아 주입한다.
    한 번 주입한 src는 비우지 않는다 — 되돌아 스크롤할 때 다시 회색이 되는 걸 막기 위함. */
 const THUMB_ROOT_MARGIN='1000px 0px';
+// 대표 썸네일만 관리한다. 정상 이미지는 관찰·타이머에서 즉시 제외한다.
+const rgPendingCards=new Map(),rgAutoRetried=new WeakSet(),rgDeferredCards=new Set();
+function rgResumeCardRetries(){
+  if(document.hidden||document.body.classList.contains('lb-open'))return;
+  for(const im of rgDeferredCards){
+    if(im.isConnected&&im._rgCard?.button){
+      rgRetryObserver?.unobserve(im.parentElement);
+      rgRetryObserver?.observe(im.parentElement);
+    }
+  }
+  rgDeferredCards.clear();
+}
+document.addEventListener('visibilitychange',rgResumeCardRetries);
+const rgRetryObserver=typeof IntersectionObserver==='function'?new IntersectionObserver(entries=>{
+  for(const e of entries){
+    const im=e.target.querySelector('img.lazy-thumb'),r=im?._rgCard;
+    if(!r?.button||!im.isConnected){rgRetryObserver.unobserve(e.target);continue;}
+    rgDeferredCards.delete(im);
+    clearTimeout(r.delay);
+    if(e.isIntersecting&&e.intersectionRatio>0)r.delay=setTimeout(()=>rgRetryCard(im,r),450);
+  }
+}):null;
+function rgStopCard(im){
+  const r=im?._rgCard;
+  if(!r)return;
+  rgDeferredCards.delete(im);
+  clearTimeout(r.delay);clearTimeout(r.watch);
+  if(r.button){rgRetryObserver?.unobserve(r.box);r.button.remove();}
+  if(rgPendingCards.get(r.item)===im)rgPendingCards.delete(r.item);
+  im.onload=im.onerror=null;
+  im._rgThumbTok=null;im._rgCard=null;
+}
+function rgForgetCard(card){
+  thumbObserver?.unobserve(card);
+  rgStopCard(card.querySelector('.thumb img.lazy-thumb'));
+  if(subThumbObserver)card.querySelectorAll('img.lazy-sub-thumb').forEach(im=>subThumbObserver.unobserve(im));
+}
+function rgRetryCard(im,r){
+  if(im._rgCard!==r||!r.button||!im.isConnected||rgAutoRetried.has(r.item)||!rgHasThumb(r.item))return;
+  if(document.hidden||document.body.classList.contains('lb-open')){rgDeferredCards.add(im);return;}
+  const rect=r.box.getBoundingClientRect();
+  if(!rect.width||!rect.height||rect.bottom<=0||rect.right<=0||rect.top>=innerHeight||rect.left>=innerWidth)return;
+  rgAutoRetried.add(r.item);
+  rgStartCard(im,r.item);
+}
+function rgStartCard(im,item,viewerSrc){
+  rgStopCard(im);
+  const r={item,box:im.parentElement,key:item.thumbKey,inline:item.thumb};
+  im._rgCard=r;
+  rgPendingCards.set(item,im);
+  const current=()=>im._rgCard===r&&im.isConnected&&item.thumbKey===r.key&&item.thumb===r.inline&&!item.rgHashConflict;
+  function failed(){
+    if(im._rgCard!==r||r.button)return;
+    if(!current()){rgStopCard(im);return;}
+    clearTimeout(r.watch);
+    im._rgThumbTok=null;im.onload=im.onerror=null;
+    // 오류가 난 Blob 주소를 재시도 때 다시 쓰지 않는다. 같은 주소를 쓰는 다른 이미지는 기존 해제 절차로 보호한다.
+    const key=rgNormHash(r.key),src=im.getAttribute('src');
+    if(src&&src.startsWith('blob:')&&rgThumbUrls.get(key)===src){
+      rgThumbUrls.delete(key);rgThumbUrlAt.delete(key);
+      rgThumbUrls.set(src,src);rgThumbUrlAt.set(src,Date.now());
+    }
+    im.removeAttribute('src');
+    const b=r.button=document.createElement('button');
+    b.type='button';b.className='thumb-retry';b.textContent='↻ 다시 불러오기';
+    b.onclick=e=>{
+      e.stopPropagation();
+      if(!im.isConnected||im._rgCard!==r||!rgHasThumb(item)){toast('썸네일 저장소에서 점검해줘.');return;}
+      rgAutoRetried.add(item);
+      rgStartCard(im,item);
+    };
+    im.parentElement.appendChild(b);
+    if(!rgAutoRetried.has(item))rgRetryObserver?.observe(im.parentElement);
+  }
+  function ready(){
+    if(!current()){if(im._rgCard===r)rgStopCard(im);return;}
+    if(!im.complete||!im.naturalWidth||!im.naturalHeight){failed();return;}
+    im.dataset.loaded='1';
+    rgAutoRetried.delete(item);
+    rgStopCard(im);
+  }
+  function show(src){
+    if(!current()){if(im._rgCard===r)rgStopCard(im);return;}
+    if(r.button)return;
+    if(!src){failed();return;}
+    im.onload=ready;im.onerror=failed;
+    if(viewerSrc&&im.getAttribute('src')===src){
+      if(im.complete&&im.naturalWidth){ready();return;}
+      im.removeAttribute('src');
+      setTimeout(()=>{if(current()&&!r.button)im.src=src;},0);
+    }else im.src=src;
+  }
+  r.watch=setTimeout(()=>{
+    if(im.complete&&im.naturalWidth){ready();return;}
+    failed();
+  },15000);
+  if(viewerSrc)show(viewerSrc);
+  else if(!rgHasThumb(item))failed();
+  else rgLoadThumbInto(im,item,show);
+}
 function hydrateCardThumb(el){
-  if(!el)return;
+  if(!el?.isConnected)return;
   const im=el.querySelector('.thumb img.lazy-thumb');
-  if(!im||im.dataset.loaded==='1')return;
+  if(!im||im.dataset.loaded==='1'||im._rgCard)return;
   const it=state.items.find(x=>x.id===el.dataset.id);
-  if(!rgHasThumb(it))return;
-  rgLoadThumbInto(im,it); // thumb가 있으면 즉시, 없으면 저장소에서
-  im.dataset.loaded='1';
+  if(!it)return;
   if(thumbObserver)thumbObserver.unobserve(el);
+  rgStartCard(im,it);
 }
 const thumbObserver=(typeof IntersectionObserver==='function')
   ? new IntersectionObserver(entries=>{entries.forEach(en=>{if(en.isIntersecting)hydrateCardThumb(en.target)})},{rootMargin:THUMB_ROOT_MARGIN})
@@ -3951,8 +4056,7 @@ function renderListPreservingPosition(pos){
     let card=oldCards.get(it.id);
     if(!card||pos.changedIds.has(it.id)){
       if(card){
-        if(thumbObserver)thumbObserver.unobserve(card);
-        if(subThumbObserver)card.querySelectorAll('img.lazy-sub-thumb').forEach(im=>subThumbObserver.unobserve(im));
+        rgForgetCard(card);
       }
       const tpl=document.createElement('template');tpl.innerHTML=cardHtml(it);
       card=tpl.content.firstElementChild;fresh.push(card);
@@ -3964,8 +4068,7 @@ function renderListPreservingPosition(pos){
   box.replaceChildren(fragment);
   for(const card of pos.cards){
     if(card.isConnected)continue;
-    if(thumbObserver)thumbObserver.unobserve(card);
-    if(subThumbObserver)card.querySelectorAll('img.lazy-sub-thumb').forEach(im=>subThumbObserver.unobserve(im));
+    rgForgetCard(card);
   }
   fresh.forEach(bindCardEl);
   listShown=visible.length;
@@ -3974,6 +4077,8 @@ function renderListPreservingPosition(pos){
 }
 function renderList(pos){
   if(pos){renderListPreservingPosition(pos);return;}
+  for(const im of rgPendingCards.values())rgStopCard(im);
+  rgRetryObserver?.disconnect();
   if(thumbObserver)thumbObserver.disconnect(); // 제거할 대표 카드의 관찰 해제; 새 카드는 bindCardEl에서 다시 등록
   if(subThumbObserver)subThumbObserver.disconnect(); // 이전 카드 DOM의 관찰 해제 (빈 결과 포함)
   listItems=filtered(); const box=$('#list');
@@ -5092,8 +5197,7 @@ function toggleItemFav(it,updateTimestamp=true){
     const index=listItems.findIndex(x=>x.id===it.id);
     if(index>=0){listItems.splice(index,1);if(index<listShown)listShown--;}
     if(card){
-      if(thumbObserver)thumbObserver.unobserve(card);
-      if(subThumbObserver)card.querySelectorAll('img.lazy-sub-thumb').forEach(im=>subThumbObserver.unobserve(im));
+      rgForgetCard(card);
       card.remove();
     }
     $('#view-info').textContent=listItems.length+'개 표시';
@@ -5821,6 +5925,7 @@ async function importData(file,initialRev){
 let lightboxItemId=null;
 let lightboxTouchX=0, lightboxTouchY=0;
 let lbPlaylist=[];
+let lbPendingOrigin=null;
 let lbPos=-1;
 let lbTimer=null;
 let lbPlaying=false;
@@ -5851,6 +5956,8 @@ function lbPrefetch(){
   else if(rgHasThumb(image))rgThumbUrl(image.thumbKey); // 저장소 것은 Blob 주소만 미리 만들어 둔다
 }
 function renderLightbox(){
+  const prev=$('#lb-img');
+  if(prev){prev.onload=null;prev._rgThumbTok=null;}
   const box=$('#lightbox');
   if(!box||lbPos<0||!lbPlaylist.length)return;
   const entry=lbPlaylist[lbPos];
@@ -5858,7 +5965,23 @@ function renderLightbox(){
   const lbImage=lbEntryImage(entry);
   if(!it||!rgHasThumb(lbImage)){closeLightbox(false);return;}
   lightboxItemId=it.id;
-  rgLoadThumbInto($('#lb-img'),lbImage);
+  const viewer=prev,key=lbImage.thumbKey,inline=lbImage.thumb;
+  rgLoadThumbInto(viewer,lbImage,src=>{
+    // 대표 이미지가 실제로 열린 경우에만 그 카드의 실패·대기 중인 요청을 대체한다.
+    if(src&&entry.sub<0&&rgPendingCards.has(it)){
+      const token=viewer._rgThumbTok;
+      viewer.onload=()=>{
+        const im=rgPendingCards.get(it);
+        if(lbPlaylist[lbPos]!==entry||!im?.isConnected||!viewer.complete||!viewer.naturalWidth||viewer._rgThumbTok!==token||
+           viewer.currentSrc!==viewer.src||viewer.getAttribute('src')!==src||
+           it.thumbKey!==key||it.thumb!==inline||!rgHasThumb(it))return;
+        viewer.onload=null;
+        rgStartCard(im,it,src);
+      };
+    }
+    if(src)viewer.src=src;else viewer.removeAttribute('src');
+    if(viewer.onload&&viewer.complete&&viewer.naturalWidth)viewer.onload();
+  });
   $('#lb-title').textContent=(it.title||'결과')+(entry.sub>=0?` · 보조 ${entry.sub+1}/${(it.subs||[]).length}`:'');
   $('#lb-count').textContent=stars(it.score);
   const fav=$('#lb-fav');
@@ -5934,6 +6057,7 @@ function openLightbox(){
   let list=buildLbPlaylist();
   let pos=list.findIndex(e=>e.id===it.id&&e.sub===-1);
   if(pos<0){list=[{id:it.id,sub:-1}];pos=0;} // 필터 밖 아이템(상세에서 연 경우)은 단독 재생
+  lbPendingOrigin=rgPendingCards.get(it)?.closest('.card')||null;
   lbPlaylist=list;
   lbPos=pos;
   lightboxItemId=it.id;
@@ -5945,6 +6069,11 @@ function openLightbox(){
   renderLightbox();
 }
 function closeLightbox(doFocus=true){
+  const viewer=$('#lb-img');
+  if(viewer){
+    if(viewer.onload&&viewer.complete&&viewer.naturalWidth)viewer.onload();
+    viewer.onload=null;viewer._rgThumbTok=null;viewer.removeAttribute('src');
+  }
   closeLbPrompt(false);
   lbSetPlaying(false);
   const lastId=(lbPos>=0&&lbPlaylist[lbPos])?lbPlaylist[lbPos].id:lightboxItemId;
@@ -5956,6 +6085,8 @@ function closeLightbox(doFocus=true){
   if(doFocus)lbClickShield();
   // 아이템 데이터를 안 건드렸으니 전체 재렌더 불필요 → 마지막 본 카드만 선택/스크롤
   if(doFocus)focusCardAfterLightbox(lastId);
+  lbPendingOrigin=null;
+  rgResumeCardRetries();
 }
 /* 뷰어가 닫힌 직후 두 번째 클릭/탭(더블클릭·더블탭 습관)이 뷰어 자리에 있던 카드·상세 패널로
    그대로 내려가는 '클릭 관통'을 막는다. 닫힌 뒤 짧은 시간 동안 문서 전체의 click/touchend를 한 번 삼키고,
@@ -5982,7 +6113,7 @@ function focusCardAfterLightbox(id){
   // 편집 오버레이가 #detail-panel을 재사용 중이면 renderDetail만 호출해 내용 갱신
   renderDetail();
   const el=document.querySelector('#list .card[data-id="'+CSS.escape(id)+'"]');
-  if(el){try{el.scrollIntoView({block:'center',behavior:'smooth'})}catch(_){el.scrollIntoView()}}
+  if(el&&el!==lbPendingOrigin){try{el.scrollIntoView({block:'center',behavior:'smooth'})}catch(_){el.scrollIntoView()}}
 }
 function stepLightbox(delta){
   if(lbPlaylist.length<2||lbPos<0)return;
