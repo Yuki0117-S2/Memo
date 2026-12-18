@@ -1074,23 +1074,71 @@
     };
   }
 
-  async function rgExistingImageIds(){
+  function rgRememberImageFile(ids,file){
+    if(!file?.id)return;
+    ids.add(file.id);
+    if(typeof file.name==='string'&&file.name)ids.names.set(file.id,file.name);
+    const stamp=rgDriveFileStamp(file);
+    if(stamp)ids.stamps.set(file.id,stamp);
+    if(ids.sha256&&file.sha256Checksum)ids.sha256.set(file.id,rgNormHex64(file.sha256Checksum));
+  }
+  async function rgExistingImageIds(forSave=false){
     const ids=new Set();ids.stamps=new Map();ids.names=new Map();let pageToken='';
+    if(forSave)ids.sha256=new Map();
     do{
-      const params=new URLSearchParams({spaces:'appDataFolder',fields:'nextPageToken,incompleteSearch,files(id,name,version,md5Checksum,size)',
+      const params=new URLSearchParams({spaces:'appDataFolder',fields:'nextPageToken,incompleteSearch,files(id,name,version,md5Checksum,size'+(forSave?',sha256Checksum':'')+')',
         q:"name contains 'rg_img_' and 'appDataFolder' in parents and trashed=false",pageSize:'1000'});
       if(pageToken)params.set('pageToken',pageToken);
-      const data=await (await driveFetch(DRIVE_API+'?'+params.toString())).json();
+      const readPage=async()=>await (await driveFetch(DRIVE_API+'?'+params.toString(),forSave?{cache:'no-store'}:undefined)).json();
+      const data=forSave?await rgNetRetry('Drive 이미지 목록 페이지',readPage):await readPage();
       if(data.incompleteSearch)throw new Error('Drive 이미지 파일 목록이 불완전해 작업을 중단했어.');
-      (data.files||[]).forEach(file=>{if(file.id){ids.add(file.id);if(typeof file.name==='string'&&file.name)ids.names.set(file.id,file.name);const stamp=rgDriveFileStamp(file);if(stamp)ids.stamps.set(file.id,stamp);}});pageToken=data.nextPageToken||'';
+      (data.files||[]).forEach(file=>rgRememberImageFile(ids,file));pageToken=data.nextPageToken||'';
     }while(pageToken);
     return ids;
   }
 
-  // ── Result Gallery Drive 저장 전용: 네트워크 끊김 재시도 ──
-  // 공용 driveFetch는 건드리지 않고, uploadDriveSlotRG 안의 호출만 감싼다.
-  // 재시도 대상: fetch 자체가 끊긴 경우(TypeError: Failed to fetch / network error)만. 서버가 거절한 오류(인증 만료·용량 등)는 그대로 멈춘다.
+  // 버전이 증가해도 같은 파일의 크기와 MD5가 유지된 경우에만 추가 내용 검증을 시도한다.
+  function rgImageVersionAdvanced(before,after){
+    try{
+      const a=JSON.parse(before),b=JSON.parse(after);
+      return Array.isArray(a)&&Array.isArray(b)&&a.length===3&&b.length===3&&
+        /^\d+$/.test(a[0])&&/^\d+$/.test(b[0])&&BigInt(b[0])>BigInt(a[0])&&
+        /^[a-f0-9]{32}$/i.test(a[1])&&a[1]===b[1]&&/^\d+$/.test(a[2])&&a[2]===b[2];
+    }catch(_){return false;}
+  }
+
+  async function rgGetImageMeta(id){
+    const fields='id,name,version,md5Checksum,size,sha256Checksum,trashed,spaces';
+    const url=DRIVE_API+'/'+encodeURIComponent(id)+'?'+new URLSearchParams({fields});
+    const file=await (await driveFetch(url,{cache:'no-store'})).json();
+    if(file?.id!==id)throw new Error('Drive 이미지 파일 ID를 확인할 수 없어 저장을 중단했어.');
+    if(file.trashed===true)return null;
+    if(file.trashed!==false||!file.spaces?.includes('appDataFolder')||!file.name?.startsWith('rg_img_')||!rgDriveFileStamp(file))
+      throw new Error('Drive 이미지 파일 정보를 확인할 수 없어 저장을 중단했어.');
+    return file;
+  }
+
+  async function rgFindMissingImage(id,ids){
+    try{
+      const file=await rgNetRetry('목록에서 빠진 이미지 확인',()=>rgGetImageMeta(id));
+      if(!file)return false;
+      rgRememberImageFile(ids,file);
+      return true;
+    }catch(e){if(e.status===404)return false;throw e;}
+  }
+
+  // 요청 한도 대기는 갤러리 저장 중에만 적용하고, 쓰기는 기존 재검증 경로를 거쳐 재시도한다.
   const RG_NET_RETRY_DELAYS=[2000,5000,10000];
+  const RG_LIMIT_DELAYS=[2000,4000,8000,16000,32000];
+  async function rgWaitForLimit(stats){
+    while(stats&&stats===rgNetStats&&stats.pauseUntil>Date.now()){
+      await new Promise(resolve=>setTimeout(resolve,stats.pauseUntil-Date.now()));
+    }
+  }
+  function rgRateLimited(e){
+    return e?.status===429||(e?.status===403&&
+      (e.reason?/^(userRateLimitExceeded|rateLimitExceeded)$/.test(e.reason):/^(user )?rate limit exceeded\.?$/i.test(String(e.message||'').trim())));
+  }
   let rgNetStats=null; // 저장 1회 동안의 재시도 기록 {retries,lastRetry,lastFailed}
   function rgIsNetError(e){
     return !!e&&e instanceof TypeError&&/failed to fetch|fetch failed|terminated|aborted|socket|econn|etimedout|enotfound|network ?error|networkerror|load failed|err_|body stream|stream/i.test(String(e.message||''));
@@ -1107,9 +1155,21 @@
     return false;
   }
   async function rgNetRetry(label,fn){
+    const stats=rgNetStats;
     for(let attempt=0;;attempt++){
+      if(stats?.pauseUntil)await rgWaitForLimit(stats);
       try{return await fn(attempt);}
       catch(e){
+        if(stats&&stats===rgNetStats&&rgRateLimited(e)){
+          if(e.rgExhausted||attempt>=RG_LIMIT_DELAYS.length||e.retryAfterMs>120000){
+            stats.lastFailed=label;e.rgExhausted=true;throw e;
+          }
+          const wait=Math.max(e.retryAfterMs||0,RG_LIMIT_DELAYS[attempt]+Math.floor(Math.random()*1000));
+          stats.pauseUntil=Math.max(stats.pauseUntil||0,Date.now()+wait);
+          stats.retries++;stats.limits++;stats.lastRetry=label;
+          setStatus('Drive 요청 한도에 도달했어. '+Math.ceil(wait/1000)+'초 뒤 다시 시도할게. ('+label+')','loading');
+          continue;
+        }
         if(!rgIsNetError(e))throw e;
         if(attempt>=RG_NET_RETRY_DELAYS.length){if(rgNetStats)rgNetStats.lastFailed=label;throw e;}
         if(rgNetStats){rgNetStats.retries++;rgNetStats.lastRetry=label;}
@@ -1141,12 +1201,8 @@
           typeof rgFindCreatedFile==='function'?[await rgFindCreatedFile(name)]:[];
         for(const cand of cands){
           if(!cand?.id||existing?.has(cand.id))continue;
-          let meta=cand;
-          if(typeof driveFetch==='function'&&typeof DRIVE_API!=='undefined'&&typeof URLSearchParams==='function'){
-            const params=new URLSearchParams({fields:'id,name,modifiedTime,version,md5Checksum,size'});
-            meta=await (await driveFetch(DRIVE_API+'/'+encodeURIComponent(cand.id)+'?'+params.toString())).json();
-          }else if(multi)continue;
-          if(!meta||meta.id!==cand.id)continue;
+          const meta=await rgGetImageMeta(cand.id);
+          if(!meta||meta.name!==name)continue;
           if(typeof verify==='function'&&!(await verify(meta)))continue;
           return meta;
         }
@@ -1210,6 +1266,13 @@
   }
   function rgDriveHistoryLines(){
     const lines=['Drive 저장 실패 이력 (Drive 저장이 성공하면 요약 1줄로 정리됩니다)'];
+    const latest=rgLsGet('rg_drive_image_check_v1',null);
+    if(latest?.counts){
+      const c=latest.counts;
+      lines.push('마지막 이미지 확인 ('+latest.at+') · '+latest.result,
+        '  버전만 변경 후 재사용 '+c.versionReuse+' · 본문 대조 '+c.bodyChecks+' · 목록 재조회 '+c.relisted+' · 개별 조회 '+c.lookups+' · 개별 조회로 발견 '+c.found+' · 조회 상한 이후 목록 기준 처리 '+(c.listOnly||0)+' · 요청 한도 재시도 '+c.limits,
+        '  새 파일 사유 · 이전 연결 없음 '+c.unlinked+' · 이미지 변경 '+c.changed+' · 기존 파일 없음 '+c.missing+' · 파일 정보 불일치 '+c.stamp+' · 내용 불일치 '+c.content+' · 소유권/형식 등 '+c.other);
+    }
     const list=rgDriveHistoryGet();
     if(!list.length)lines.push('  현재 해결되지 않은 Drive 저장 실패 없음');
     for(const e of list){
@@ -2767,7 +2830,9 @@
     let mainWriteStarted=false,slotWriteStarted=false,createdSlotId='',observedId='',commit,checkpoint;
     const trackingWindow=typeof window!=='undefined'?window:null;
     let previousProgress,trackingProgress,previousStorageProgress,storageProgress;
-    rgNetStats={retries:0,lastRetry:'',lastFailed:''};
+    const counts={versionReuse:0,bodyChecks:0,relisted:0,lookups:0,found:0,listOnly:0,limits:0,unlinked:0,changed:0,missing:0,stamp:0,content:0,other:0};
+    let result='중단';
+    rgNetStats={retries:0,lastRetry:'',lastFailed:'',limits:0,pauseUntil:0};
     try{
       const verifyExport=typeof rgVerifyInlineHashesForExport==='function'?rgVerifyInlineHashesForExport:(typeof trackingWindow?.rgVerifyInlineHashesForExport==='function'?trackingWindow.rgVerifyInlineHashesForExport:null);
       if(verifyExport)await verifyExport(Array.isArray(state?.items)?state.items:[]);
@@ -2857,7 +2922,7 @@
       setStatus('Drive 백업 색인 확인 중…','loading');
       const [v3,listedImages]=await Promise.all([
         rgNetRetry('Drive 색인 읽기',()=>rgV3Load(localLock)),
-        localLock?rgNetRetry('Drive 이미지 파일 목록',()=>rgExistingImageIds()):null
+        localLock?rgExistingImageIds(true):null
       ]);
       const prevRef=new Map();let prevInfo=null,v2File=null;
       if(v3.index||v3.hasOrphanSlots){
@@ -2928,7 +2993,7 @@
       const target=rgV3PickTarget(v3);
       setStatus('기존 Drive 이미지 파일 확인 중...','loading');
       rgRecordSaveStage('Drive 파일 목록 확인',0,items.length);
-      const existing=listedImages||await rgNetRetry('Drive 이미지 파일 목록',()=>rgExistingImageIds());
+      let existing=listedImages||await rgExistingImageIds(true);
       checkpoint.select(v2File?.id);
       const claimedIds=new Set();
       const refFileOwners=new Map();
@@ -2943,6 +3008,36 @@
       for(const it of items){
         const d=checkpoint.get(it.meta.id,existing);
         if(d){preCheckpoints.set(it.meta.id,d);markOwner(d.id,it.meta.id);}
+      }
+      // 목록 반영이 늦으면 개별 조회 전에 최신 목록을 한 번 더 읽는다.
+      const absent=new Set();
+      for(const it of items){
+        const p=prevRef.get(it.meta.id),d=preCheckpoints.get(it.meta.id);
+        if(p?.imageFileId&&!existing.has(p.imageFileId))absent.add(p.imageFileId);
+        if(d?.id&&!existing.has(d.id))absent.add(d.id);
+      }
+      if(absent.size>32){
+        counts.relisted++;
+        existing=await rgExistingImageIds(true);
+      }
+      const checkedMissing=new Map();
+      let missingChecksDone;
+      async function checkMissing(id){
+        if(!id||existing.has(id))return;
+        if(!checkedMissing.has(id)){
+          if(counts.lookups>=64){
+            // 진행 중인 응답까지 확인한다. 목록이 실제 파일을 빠뜨렸다면 대량 중복 생성을 막는다.
+            missingChecksDone??=Promise.all(checkedMissing.values());
+            await missingChecksDone;
+            if(counts.found)throw new Error('Drive 목록에서 실제 파일이 누락돼 중복 업로드를 막기 위해 중단했어. 잠시 뒤 다시 저장해줘.');
+            // 목록을 두 번 읽고 개별 조회도 모두 404/휴지통이면 상한 때문에 매번 저장이 막히지 않도록 한다.
+            counts.listOnly++;
+            return;
+          }
+          counts.lookups++;
+          checkedMissing.set(id,rgFindMissingImage(id,existing).then(found=>{if(found)counts.found++;}));
+        }
+        await checkedMissing.get(id);
       }
       const rgImgOwnerProof=async(cardId,fileId,stamp,sig,fmtVer)=>{
         if(!cardId||!fileId||!stamp||!sig||!(Number(fmtVer)>=4)||typeof rgSha256!=='function')return '';
@@ -2977,27 +3072,36 @@
         delete meta.imageUploadError;delete meta.rgImageFormatVer;delete meta.rgImageOwnerProof;
         const fmtVer=typeof RG_IMG_PAYLOAD_FMT_VER==='number'?RG_IMG_PAYLOAD_FMT_VER:4;
         if(!meta.imageHadVisual){delete meta.rgImageOwnerProof;meta.imageFileId='';delete meta.imageStamp;mainItems[index]=meta;idx++;progress();return;}
+        if(prev?.imageFileId&&prev.imageSig===sig&&!existing.has(prev.imageFileId))await checkMissing(prev.imageFileId);
         const sameRevision=tracked&&prev?.rgTrackingVersion===tracked.version&&prev.rgImageRevision===tracked.revision&&prev.imageSig===sig;
         const curImgStamp=existing.stamps?.get?.(prev?.imageFileId)||'';
         const hasVerifiedStamp=!!(prev?.imageStamp&&curImgStamp&&curImgStamp===prev.imageStamp);
         const hasVerifiedFormat=Number(prev?.imageFormatVer)>=fmtVer;
         const prevExclusive=!!(prev?.imageFileId&&isExclusiveOwner(prev.imageFileId,meta.id)&&!claimedIds.has(prev.imageFileId));
-        const expectedPrevProof=hasVerifiedStamp&&hasVerifiedFormat&&prev?.imageFileId?await rgImgOwnerProof(meta.id,prev.imageFileId,curImgStamp,sig,fmtVer):'';
+        const prevAdvanced=!!(prev?.imageStamp&&prev.imageSig===sig&&curImgStamp&&!hasVerifiedStamp&&rgImageVersionAdvanced(prev.imageStamp,curImgStamp));
+        const expectedPrevProof=(hasVerifiedStamp||prevAdvanced)&&hasVerifiedFormat&&prev?.imageFileId?await rgImgOwnerProof(meta.id,prev.imageFileId,prev.imageStamp,sig,fmtVer):'';
         const prevOwnerOk=!!(expectedPrevProof&&prev?.imageOwnerProof===expectedPrevProof);
         const prevNameOk=prev?.imageFileId?await rgImgFileNameConsistent(existing.names?.get?.(prev.imageFileId)||'',meta.id,sig):false;
         let reusable=prev&&prev.imageFileId&&existing.has(prev.imageFileId)&&hasVerifiedStamp&&hasVerifiedFormat&&prevExclusive&&prevOwnerOk&&prevNameOk&&(sameRevision||prev.imageSig===sig);
         if(reusable)claimedIds.add(prev.imageFileId);
         let reuseId=reusable?prev.imageFileId:'',reuseStamp=reusable?curImgStamp:'',reuseProof=reusable?expectedPrevProof:'';
         const done=!reusable?preCheckpoints.get(meta.id):null;
+        if(done?.id&&done.sig===sig&&!existing.has(done.id))await checkMissing(done.id);
         const doneExclusive=!!(done?.id&&isExclusiveOwner(done.id,meta.id)&&!claimedIds.has(done.id));
         const doneStampMatch=!!(done&&done.sig===sig&&done.stamp&&existing.has(done.id)&&existing.stamps?.get?.(done.id)===done.stamp&&!(done.id===prev?.imageFileId&&prev.imageStamp&&!hasVerifiedStamp));
         const doneHasFormat=Number(done?.fmtVer)>=fmtVer;
-        const expectedDoneProof=doneStampMatch&&doneHasFormat&&done?.id?await rgImgOwnerProof(meta.id,done.id,done.stamp,sig,fmtVer):'';
+        const doneCurrent=done?.id?existing.stamps.get(done.id):'';
+        const doneAdvanced=!!(doneCurrent&&done.sig===sig&&done.stamp&&done.id!==prev?.imageFileId&&done.stamp!==doneCurrent&&rgImageVersionAdvanced(done.stamp,doneCurrent));
+        const expectedDoneProof=(doneStampMatch||doneAdvanced)&&doneHasFormat&&done?.id?await rgImgOwnerProof(meta.id,done.id,done.stamp,sig,fmtVer):'';
         const doneOwnerOk=!!(expectedDoneProof&&done?.itemId===meta.id&&done?.ownerProof===expectedDoneProof);
-        const doneNameOk=doneStampMatch&&done?.id?await rgImgFileNameConsistent(existing.names?.get?.(done.id)||'',meta.id,sig):false;
+        const doneNameOk=(doneStampMatch||doneAdvanced)&&done?.id?await rgImgFileNameConsistent(existing.names?.get?.(done.id)||'',meta.id,sig):false;
         if(!reusable&&doneStampMatch&&doneHasFormat&&doneExclusive&&doneOwnerOk&&doneNameOk){reusable=true;reuseId=done.id;reuseStamp=done.stamp;reuseProof=expectedDoneProof;claimedIds.add(done.id);resumed++;}
         const verifyTargets=[];
         if(!reusable){
+          if(prevAdvanced&&prevExclusive&&prevOwnerOk&&prevNameOk)
+            verifyTargets.push({id:prev.imageFileId,beforeStamp:curImgStamp,advanced:true,fromCheckpoint:false});
+          if(doneAdvanced&&doneExclusive&&doneOwnerOk&&doneNameOk)
+            verifyTargets.push({id:done.id,beforeStamp:doneCurrent,advanced:true,fromCheckpoint:true});
           if(prev?.imageFileId&&existing.has(prev.imageFileId)&&curImgStamp&&!claimedIds.has(prev.imageFileId)&&(!prev.imageStamp||(hasVerifiedStamp&&(!hasVerifiedFormat||!prevExclusive||!prevOwnerOk||!prevNameOk)))){
             let sigMatches=prev.imageSig===sig;
             if(!sigMatches&&prev.imageSig&&!String(prev.imageSig).startsWith('sha256:')){
@@ -3023,27 +3127,10 @@
              (legacy.subs===undefined||(Array.isArray(legacy.subs)&&Array.from(legacy.subs).every(s=>s&&typeof s==='object'&&!Array.isArray(s)&&(!('id' in s)||s.id==null||typeof s.id==='string'||Number.isFinite(s.id))&&(!('thumb' in s)||s.thumb===undefined||s.thumb===''||isData(s.thumb)))))&&
              await rgSameImageContents(item,legacy)&&(!String(sig||'').startsWith('sha256:')||await rgStrongImageSig(legacy)===sig));
         }
-        for(const cand of verifyTargets){
-          if(claimedIds.has(cand.id))continue;
-          let legacy;
-          try{legacy=await rgNetRetry('기존 이미지 파일 읽기',()=>readDriveFile(cand.id));}
-          catch(e){if((typeof rgIsTransientOrAuthError==='function'&&rgIsTransientOrAuthError(e))||!(e instanceof SyntaxError))throw e;}
-          if(await validImageBody(legacy)){
-            const afterStamp=await rgNetRetry('이미지 파일 상태 확인',()=>rgReadFileStamp(cand.id));
-            if(cand.beforeStamp===afterStamp){
-              if(claimedIds.has(cand.id))continue;
-              claimedIds.add(cand.id);
-              reusable=true;reuseId=cand.id;reuseStamp=afterStamp;
-              const verifiedProof=await rgImgOwnerProof(meta.id,cand.id,afterStamp,sig,fmtVer);
-              reuseProof=verifiedProof;
-              if(cand.fromCheckpoint)resumed++;else migrated++;
-              await checkpoint.put(meta.id,{id:reuseId,sig,stamp:afterStamp,fmtVer,itemId:meta.id,ownerProof:verifiedProof});checkpointed++;break;
-            }
-          }
-        }
-        if(reusable){meta.imageFileId=reuseId;meta.imageStamp=reuseStamp||curImgStamp||'';meta.rgImageFormatVer=fmtVer;if(reuseProof)meta.rgImageOwnerProof=reuseProof;skipped++;}
-        else{
-          // 올릴 때만 썸네일 글자를 만든다(카드에 없으면 저장소에서 읽음). 파일 형식은 예전과 같다.
+        // 실제 업로드와 버전 변경 검증에서 동일한 JSON을 사용한다. 일반 재사용 때는 읽지 않는다.
+        let payload,localDigest;
+        async function getPayload(){
+          if(payload)return payload;
           const mainData=(item.thumb||item.key)?await rgImgData(item):'';
           if((item.thumb||item.key)&&!isData(mainData))throw new Error('썸네일 저장소에서 대표 이미지를 읽지 못해 저장을 중단했어. 기존 백업은 그대로야.');
           const subsData=[];
@@ -3055,25 +3142,72 @@
           }
           const imgPayload={version:1,kind:'result-gallery-item-images',itemId:meta.id,thumb:mainData,subs:subsData};
           if(String(sig||'').startsWith('sha256:')&&(await rgStrongImageSig(imgPayload))!==sig)throw new Error('업로드할 이미지 내용과 검증 서명이 일치하지 않아 저장을 중단했어. 기존 백업은 그대로야.');
+          payload=imgPayload;
+          return payload;
+        }
+        async function matchesBytes(sha,size){
+          if(!localDigest){
+            const bytes=new TextEncoder().encode(JSON.stringify(await getPayload()));
+            const hash=await crypto.subtle.digest('SHA-256',bytes);
+            localDigest={size:String(bytes.length),sha:Array.from(new Uint8Array(hash),b=>b.toString(16).padStart(2,'0')).join('')};
+          }
+          return localDigest.sha===sha&&localDigest.size===String(size);
+        }
+        let contentMismatch=false;
+        for(const cand of verifyTargets){
+          if(claimedIds.has(cand.id))continue;
+          const sha=cand.advanced&&existing.sha256?.get(cand.id);
+          if(sha){
+            if(!await matchesBytes(sha,JSON.parse(cand.beforeStamp)[2])){contentMismatch=true;continue;}
+          }else{
+            counts.bodyChecks++;
+            let legacy;
+            try{legacy=await rgNetRetry('기존 이미지 파일 읽기',()=>readDriveFile(cand.id,null,true));}
+            catch(e){if(!(e instanceof SyntaxError))throw e;}
+            if(!await validImageBody(legacy)){contentMismatch=true;continue;}
+            const after=await rgNetRetry('이미지 파일 상태 확인',()=>rgGetImageMeta(cand.id));
+            if(!after||rgDriveFileStamp(after)!==cand.beforeStamp)continue;
+          }
+          if(claimedIds.has(cand.id))continue;
+          claimedIds.add(cand.id);
+          reusable=true;reuseId=cand.id;reuseStamp=cand.beforeStamp;
+          reuseProof=await rgImgOwnerProof(meta.id,cand.id,reuseStamp,sig,fmtVer);
+          if(cand.advanced)counts.versionReuse++;
+          if(cand.fromCheckpoint)resumed++;else if(!cand.advanced)migrated++;
+          if(!cand.advanced||cand.fromCheckpoint){
+            await checkpoint.put(meta.id,{id:reuseId,sig,stamp:reuseStamp,fmtVer,itemId:meta.id,ownerProof:reuseProof});checkpointed++;
+          }
+          break;
+        }
+        if(reusable){meta.imageFileId=reuseId;meta.imageStamp=reuseStamp||curImgStamp||'';meta.rgImageFormatVer=fmtVer;if(reuseProof)meta.rgImageOwnerProof=reuseProof;skipped++;}
+        else{
+          const imgPayload=await getPayload();
           const idTag=/[^a-zA-Z0-9_-]/.test(String(meta.id||''))&&typeof rgSha256==='function'?'_'+(await rgSha256(String(meta.id))).slice(0,12):'';
           const name=rgImgFileName(meta.id).replace(/\.json$/,'')+idTag+'_'+sig.slice(7)+'.json';
           const written=await rgNetRetryCreate('새 이미지 파일 업로드',name,()=>writeDriveFile(null,imgPayload,name),existing,async candMeta=>{
-            if(!candMeta?.id||claimedIds.has(candMeta.id))return false;
+            if(!candMeta?.id||claimedIds.has(candMeta.id)||!isExclusiveOwner(candMeta.id,meta.id))return false;
             const beforeStamp=rgDriveFileStamp(candMeta);
+            if(candMeta.sha256Checksum)return matchesBytes(rgNormHex64(candMeta.sha256Checksum),candMeta.size);
             if(!beforeStamp||typeof readDriveFile!=='function'||typeof rgSameImageContents!=='function'||typeof rgReadFileStamp!=='function')return false;
             let body;
-            try{body=await readDriveFile(candMeta.id);}
+            try{body=await readDriveFile(candMeta.id,null,true);}
             catch(e){
               if((typeof rgIsTransientOrAuthError==='function'&&rgIsTransientOrAuthError(e))||!(e instanceof SyntaxError))throw e;
               return false;
             }
             if(!await validImageBody(body))return false;
-            const afterStamp=await rgReadFileStamp(candMeta.id);
+            const afterStamp=rgDriveFileStamp(await rgGetImageMeta(candMeta.id));
             return !!(afterStamp&&afterStamp===beforeStamp);
           });
           if(!written?.id)throw new Error('새 이미지 파일 ID를 확인하지 못했어.');
           claimedIds.add(written.id);
           meta.imageFileId=written.id;meta.rgImageFormatVer=fmtVer;uploaded++;
+          if(contentMismatch)counts.content++;
+          else if(!prev?.imageFileId)counts.unlinked++;
+          else if(prev.imageSig!==sig)counts.changed++;
+          else if(!existing.has(prev.imageFileId))counts.missing++;
+          else if(!hasVerifiedStamp&&!prevAdvanced)counts.stamp++;
+          else counts.other++;
           // Persist a completed upload too, so a later main-file failure doesn't repeat it.
           // Metadata from the upload response describes the exact write, without a racing read.
           const stamp=rgDriveFileStamp(written);meta.imageStamp=stamp||'';
@@ -3234,6 +3368,7 @@
       rgRecordSaveStage('Drive 저장 완료',idx,items.length);
       rgDriveDiag('drive.save.end',{cards:items.length,uploaded,skipped});
       rgDriveHistoryResolve();
+      result='완료';
     }catch(e){
       if(!mainWriteStarted&&createdSlotId&&createdSlotId!==observedId)try{
         const referenced=await rgIsSlotIdReferenced(createdSlotId);
@@ -3247,6 +3382,9 @@
       }catch(_){}
       setStatus((mainWriteStarted?'Drive 색인 저장 결과를 확인하지 못했어. 백업 목록을 다시 확인해줘.':slotWriteStarted?'Drive 저장을 중단했어. 백업 색인은 바꾸지 않았어. 쓰던 가장 오래된 슬롯은 다음 저장 때 다시 써.':'Drive 저장을 중단했어. 기존 백업은 변경하지 않았어.')+'\n'+(e.message||e)+'\n기존 이미지 파일과 로컬 데이터는 삭제하지 않았어. 완료한 작업의 재개 정보가 있으면 재연결 후 다시 저장할 때 재사용해.','err');
     }finally{
+      counts.limits=rgNetStats.limits;
+      rgNetStats=null;
+      rgLsSet('rg_drive_image_check_v1',{at:new Date().toISOString(),result,counts});
       checkpoint?.close();
       if(commit)await commit.release();
       if(trackingProgress&&trackingWindow.onResultGalleryTrackingProgress===trackingProgress)trackingWindow.onResultGalleryTrackingProgress=previousProgress;
@@ -4286,6 +4424,7 @@
   }
 
   async function driveFetch(url,opt={}){
+    if(rgNetStats?.pauseUntil>Date.now()&&opt.method!=='DELETE')await rgWaitForLimit(rgNetStats);
     const token=await ensureToken();
     // 인증 대기나 네트워크 재시도 중 잠금이 만료되면 늦은 쓰기를 보내지 않는다.
     if(activeDriveCommit&&(opt.method==='POST'||opt.method==='PATCH')){
@@ -4300,6 +4439,11 @@
       const err=await res.json().catch(()=>({error:{message:res.statusText}}));
       const e=new Error(err.error?.message || String(res.status));
       e.status=res.status;
+      if(rgNetStats&&(res.status===403||res.status===429)){
+        e.reason=err.error?.errors?.[0]?.reason;
+        const after=res.headers?.get?.('Retry-After');
+        if(after)e.retryAfterMs=/^\d+$/.test(after)?Number(after)*1000:Math.max(0,Date.parse(after)-Date.now())||0;
+      }
       throw e;
     }
     return res;
