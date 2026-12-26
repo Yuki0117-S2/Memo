@@ -184,10 +184,11 @@
   // 이미지는 불변 문자열 참조만 유지한다. 저장 중 편집과 분리하면서 전체 카드 JSON 생성을 피한다.
   function loraDriveSnapshot(cards){
     if(!Array.isArray(cards))throw new Error('LoRA 카드 목록을 읽지 못해 저장을 중단했어.');
-    return cards.map(card=>{
+    return cards.map((card,index)=>{
+      if(!card||typeof card!=='object')throw new Error((index+1)+'번 LoRA 카드를 읽지 못했어.');
       const {images=[],representativeImage,rawMetadata,...fields}=card;
       if(!Array.isArray(images)||images.some(im=>!im||typeof im.dataUrl!=='string'||!im.dataUrl))
-        throw new Error('LoRA 이미지가 손상돼 저장을 중단했어. 원본 카드를 확인해줘.');
+        throw new Error(loraCardLabel(card,index+1)+' · 로컬 이미지 데이터가 없거나 손상됐어.');
       const snapshot=jsonClone(fields);
       snapshot.images=images.map(({id,name,dataUrl,addedAt})=>({id,name,dataUrl,addedAt}));
       return snapshot;
@@ -355,7 +356,7 @@
     if(nextSpare)plan.spare=nextSpare;
     return plan;
   }
-  async function publishDriveSlots(commit,name,source,plan,payload,checked){
+  async function publishDriveSlots(commit,name,source,plan,payload,checked,write=writeDriveFile){
     const {target,previousStamp,stamp}=plan;
     if(commit){
       await commit.verify();
@@ -368,7 +369,7 @@
     const [headStamp,targetStamp]=await Promise.all([freshStamp(source),freshStamp(target)]);
     if(headStamp!==stamp||(target&&targetStamp!==previousStamp))
       throw new Error('다른 창이나 기기에서 백업을 변경해 저장을 중단했어. 목록을 확인하고 다시 저장해줘.');
-    const written=await writeDriveFile(target?.id||null,payload,name);
+    const written=await write(target?.id||null,payload,name);
     if(!written?.id||(target&&written.id!==target.id))throw new Error('새 백업 파일을 확인할 수 없어. 목록을 다시 확인해줘.');
     const [rb,files]=commit?[await readDriveFile(written.id),await listDriveFilesByName(name)]
       :await Promise.all([readDriveFile(written.id),listDriveFilesByName(name)]);
@@ -399,11 +400,155 @@
       spare=driveRotationSpare(latest,cur.name);
     }
   }
+  // LoRA와 일반 앱은 별도 DB를 사용한다. 요청 성공이 아닌 트랜잭션 완료까지 기다린다.
+  async function openDriveResumeStore(name){
+    const storeName='checkpoints';
+    const db=await new Promise((resolve,reject)=>{
+      const req=indexedDB.open(name,1);
+      let blocked=false;
+      req.onblocked=()=>{blocked=true;reject(new Error('다른 창에서 재개 정보를 사용 중이야.'));};
+      req.onupgradeneeded=()=>{
+        if(blocked){req.transaction.abort();return;}
+        req.result.createObjectStore(storeName,{keyPath:'id'});
+      };
+      req.onerror=()=>reject(req.error);
+      req.onsuccess=()=>{
+        const conn=req.result;
+        if(blocked){conn.close();return;}
+        conn.onversionchange=()=>conn.close();
+        resolve(conn);
+      };
+    });
+    function transact(mode,run){
+      return new Promise((resolve,reject)=>{
+        const tx=db.transaction(storeName,mode);
+        let req;
+        tx.oncomplete=()=>resolve(req?.result);
+        tx.onabort=()=>reject(tx.error||new Error('재개 정보 처리 취소'));
+        try{req=run(tx.objectStore(storeName));}
+        catch(e){tx.abort();reject(e);}
+      });
+    }
+    return {transact,close:()=>db.close()};
+  }
+  // LoRA는 업로드마다 새로 생성하는 파일 ID로 한 번만 기록한다. 메인 파일 ID는 교대하므로 키로 쓰지 않는다.
+  async function openLoraCheckpoints(files){
+    const db=await openDriveResumeStore('loraLab.driveResume.db');
+    const {transact}=db;
+    const byCard=new Map(),owned=new Set(),known=new Set();
+    try{
+      for(const entry of await transact('readonly',s=>s.getAll())){
+        if(typeof entry?.id!=='string'||!entry.id)continue;
+        known.add(entry.id);
+        if(!entry.stamp||files.__files.get(entry.id)?.name!==entry.name||files.__stamps.get(entry.id)!==entry.stamp)continue;
+        if(!byCard.has(entry.cardId))byCard.set(entry.cardId,[]);
+        byCard.get(entry.cardId).push(entry);
+        owned.add(entry.id);
+      }
+    }catch(e){db.close();throw e;}
+    return {
+      known,
+      candidates:cardId=>byCard.get(cardId)||[],
+      async add(entry){
+        await transact('readwrite',s=>s.add(entry));
+        owned.add(entry.id);
+      },
+      async finish(cards){
+        // 검증된 카드에 한해 시작 시 확인한 기록과 직접 추가한 기록만 정리한다.
+        // ID는 새 파일마다 고유하므로 저장 도중 다른 창이 추가한 값은 포함되지 않는다.
+        const ids=new Set();
+        for(const card of cards){
+          if(owned.has(card.imageFileId))ids.add(card.imageFileId);
+          for(const entry of byCard.get(card.id)||[])ids.add(entry.id);
+        }
+        if(ids.size)await transact('readwrite',s=>{for(const id of ids)s.delete(id);});
+      },
+      close:()=>db.close()
+    };
+  }
+
+  // 저장 형식과 기존 v2 서명은 그대로 두고, 재개 후보만 이미지 내용과 소유 카드까지 대조한다.
+  async function loraCheckpointHashes(images){
+    if(!globalThis.crypto?.subtle)return null;
+    const hashes=[];
+    for(const im of images)hashes.push([im.id,im.name,im.addedAt,await rgSha256(im.dataUrl)]);
+    return hashes;
+  }
+  async function loraCheckpointProof(entry,hashes){
+    if(!hashes)return '';
+    return rgSha256(JSON.stringify([entry.cardId,entry.id,entry.name,entry.stamp,entry.sig,hashes]));
+  }
+  function loraCardLabel(card,number){
+    const clean=value=>String(value||'').replace(/[\r\n\t]+/g,' ').slice(0,160);
+    return number+'번 · '+(clean(card?.title)||clean(card?.fileName)||'제목 없음')+' (ID '+(clean(card?.id)||'없음')+')';
+  }
+  function loraFailureReason(error){
+    const status=Number(error?.status),reason=String(error?.reason||'');
+    const code=Number.isInteger(status)&&status>0?'HTTP '+status:'';
+    const hint=reason==='storageQuotaExceeded'?'Drive 저장공간을 확인해줘.':
+      status===401?'Drive에 다시 연결해줘.':
+      status===429||/rateLimitExceeded/i.test(reason)?'요청 한도에 걸렸어. 잠시 후 다시 시도해줘.':
+      status>=500?'Drive 서버 오류야. 잠시 후 다시 시도해줘.':
+      rgIsNetError(error)?'네트워크 연결을 확인해줘.':'';
+    // 서버 오류는 텍스트로만 표시한다. 인증값, URL, 이미지 데이터는 내역에서 제외한다.
+    const detail=[code,reason,error?.message||String(error||'원인 확인 불가'),hint].filter(Boolean).join(' · ');
+    return detail.replace(/(?:https?:\/\/|data:image\/|Bearer\s+|ya29\.|(?:access_token|refresh_token|upload_id)=)\S+/gi,'[생략]')
+      .replace(/[\r\n\t]+/g,' ').slice(0,480);
+  }
+  function loraUploadCandidates(files){
+    const grouped=new Map();
+    for(const file of files.values()){
+      const match=/^(lora_lab_img_[a-zA-Z0-9_-]*_[a-f0-9]{16}_)[a-z0-9]+\.json$/.exec(file.name);
+      if(!match)continue;
+      if(!grouped.has(match[1]))grouped.set(match[1],[]);
+      grouped.get(match[1]).push(file);
+    }
+    return grouped;
+  }
+
+  // 메인이나 재개 기록 없이 남은 파일은 이름만으로 채택하지 않는다.
+  // 이전 버전도 multipartBody에 같은 JSON을 썼다. Drive SHA-256이 없으면 본문을 직접 대조한다.
+  async function findLoraUploadedFile(candidates,payload,excluded){
+    let digest='';
+    for(const file of candidates||[]){
+      if(excluded.has(file.id))continue;
+      let stamp=rgDriveFileStamp(file);
+      try{
+        if(stamp&&globalThis.crypto?.subtle&&/^[a-f0-9]{64}$/i.test(file.sha256Checksum||'')){
+          if(!digest)digest=await rgSha256(JSON.stringify(payload));
+          if(digest!==file.sha256Checksum.toLowerCase())continue;
+        }else{
+          stamp=stamp||await rgReadFileStamp(file.id,true);
+          if(!stamp)throw new Error('기존 이미지의 버전 정보를 확인하지 못했어.');
+          let data;
+          try{data=await readDriveFile(file.id,undefined,true);}
+          catch(e){
+            if(e instanceof SyntaxError||e.rgSlotCorrupt)continue;
+            throw e;
+          }
+          if(await rgReadFileStamp(file.id,true)!==stamp)throw new Error('비교 중에 Drive 이미지가 변경됐어.');
+          if(!rgJsonEqual(data,payload))continue;
+        }
+        return {id:file.id,name:file.name,stamp};
+      }catch(e){
+        if(e.status===404)continue;
+        throw e;
+      }
+    }
+    return null;
+  }
+
   async function uploadDriveSlotLoRA(localLock=false){
     if(typeof window!=='undefined'&&window.__memoStorageLocked){setStatus('저장소 불러오기가 완료되지 않았거나 실패해서 Drive 저장을 막았어. 새로고침 후 다시 시도해줘.','err');return;}
     if(loraDriveBusy||driveRestoreBusy){setStatus('현재 Drive 작업이 끝날 때까지 기다려줘.','loading');return;}
     loraDriveBusy=true;
-    let commit,mainStarted=false;
+    let commit,checkpoints,mainStarted=false;
+    let uploaded=0,skipped=0,resumed=0,recorded=0,recovered=0;
+    const failures=[],newCards=[],found=[];
+    let activeCard='',phase='';
+    const counts=()=>`신규/갱신 ${uploaded} · 기존 백업 재사용 ${skipped}\n중단 전 작업 재사용 ${resumed}카드 · Drive에서 일치 파일 발견 ${recovered}카드`;
+    const failed=(e)=>failures.push(activeCard+'\n'+phase+' · '+loraFailureReason(e));
+    const retryHint='같은 브라우저에서 ‘Drive에 저장’을 다시 누르면 확인된 카드부터 재사용해.';
     try{
       setStatus('Drive 저장 중... (이미지 분리 저장)','loading');
       const cards=loraDriveSnapshot(state?.cards);
@@ -416,7 +561,7 @@
       let prevSlots=[],spare=null;
       // 이미지와 메인 파일은 독립 조회한다. 이전 슬롯 내용은 검증된 메인과 버전이 같을 때만 재사용한다.
       const [copies,images]=localLock?await Promise.all([
-        listDriveCopiesForSave(mainName),listDriveFilesByPrefix('lora_lab_img_')
+        listDriveCopiesForSave(mainName),listDriveFilesByPrefix('lora_lab_img_',true)
       ]):[{},null];
       let {files,checked}=copies;
       const mainFile=localLock?files[0]:await findDriveFileByName(mainName);
@@ -443,7 +588,7 @@
           prevSlots=[];
         }
       }
-      const prevRef={};
+      const prevRef=Object.create(null);
       const prevTop=prevSlots[0];
       if(prevTop && Array.isArray(prevTop.cards)){
         prevTop.cards.forEach(c=>{ if(c&&c.id) prevRef[c.id]={imageFileId:c.imageFileId||'', sig:c.imageSig||'', imageStamp:c.imageStamp||''}; });
@@ -452,21 +597,27 @@
       // 이미지 파일 목록을 한 번에 조회해 실제 존재하는 파일 ID 집합을 확보한다.
       // 목록 조회 실패 시 존재 여부를 추측하지 않고 안전하게 중단한다.
       setStatus('Drive 이미지 목록 확인 중...','loading');
-      let imgFileIds,map;
+      let map;
       try{
-        map=images||await listDriveFilesByPrefix('lora_lab_img_');
-        imgFileIds=new Set(Object.values(map));
+        map=images||await listDriveFilesByPrefix('lora_lab_img_',true);
       }catch(e){
-        throw new Error('Drive 이미지 파일 목록을 확인하지 못해 저장을 중단했어. 기존 백업은 그대로야: '+(e.message||e));
+        throw new Error('Drive 이미지 파일 목록을 확인하지 못해 저장을 중단했어. '+loraFailureReason(e));
       }
 
       const imgStamps=map&&map.__stamps instanceof Map?map.__stamps:null;
-      let uploaded=0, skipped=0, imgErrors=0, idx=0;
+      try{checkpoints=await openLoraCheckpoints(map);}
+      catch(e){throw new Error('LoRA 재개 정보를 읽지 못했어. 데이터를 지우지 말고 다시 시도해줘. '+e.message);}
+      const reserved=new Set(Object.values(prevRef).map(c=>c.imageFileId).filter(Boolean));
+      const excluded=new Set([...reserved,...checkpoints.known]);
+      const candidates=loraUploadCandidates(map.__files);
+      let idx=0;
       const total=cards.length;
       const mainCards=[];
       for(const card of cards){
         idx++;
-        setStatus(`이미지 저장 중 (${idx}/${total})\n${(card.title||'제목 없음').slice(0,40)}`,'loading');
+        activeCard=loraCardLabel(card,idx);
+        phase='로컬 이미지 확인';
+        setStatus(`카드 확인 중 (${idx}/${total})\n${counts()}\n재개 정보 기록 ${recorded}카드 · 실패 ${failures.length}카드\n${activeCard}`,'loading');
         const imgs=Array.isArray(card.images)?card.images.filter(im=>im&&im.dataUrl):[];
         const sig=loraCardImageSig(card);
         // 이미지/무거운 레거시 필드를 제외한 메타만 복사
@@ -483,14 +634,15 @@
         if(imgs.length===0){ meta.imageFileId=''; mainCards.push(meta); continue; }
 
         const prev=prevRef[card.id];
-        const prevExists=!!(prev&&prev.imageFileId&&(!imgFileIds||imgFileIds.has(prev.imageFileId)));
+        const prevExists=!!(prev?.imageFileId&&map.__files.has(prev.imageFileId));
         const curImgStamp=(prevExists&&imgStamps&&imgStamps.get(prev.imageFileId))||'';
         let reusable=false,reuseStamp='';
         if(prevExists&&prev.sig===sig&&prev.imageStamp&&curImgStamp&&curImgStamp===prev.imageStamp){
           reusable=true;reuseStamp=curImgStamp;
         }else if(prevExists&&prev.sig===sig&&!prev.imageStamp){
+          phase='기존 백업 이미지 확인';
           try{
-            const imgData=await readDriveFile(prev.imageFileId);
+            const imgData=await readDriveFile(prev.imageFileId,undefined,true);
             if(imgData&&typeof imgData==='object'&&!Array.isArray(imgData)&&
               (imgData.kind==null||imgData.kind==='lora-lab-card-images')&&
               (imgData.cardId==null||String(imgData.cardId)===String(card.id))&&
@@ -500,40 +652,102 @@
               (!curImgStamp||await rgReadFileStamp(prev.imageFileId)===curImgStamp)){
               reusable=true;reuseStamp=curImgStamp;
             }
-          }catch(_){reusable=false;}
+          }catch(e){
+            if(e.status!==404&&!(e instanceof SyntaxError)&&!e.rgSlotCorrupt)throw e;
+          }
         }
         if(reusable){
           meta.imageFileId=prev.imageFileId;
           if(reuseStamp)meta.imageStamp=reuseStamp;
           mainCards.push(meta);skipped++;continue;
         }
-        try{
-          // 변경된 이미지는 이전 슬롯의 이미지 파일을 덮어쓰지 않도록 새 불변 파일로 저장한다.
-          const imgName=loraImgFileName(card.id).replace(/\.json$/,'')+'_'+loraContentHash(sig)+'_'+Date.now().toString(36)+'.json';
-          const imgPayload={version:1,kind:'lora-lab-card-images',cardId:card.id,images:imgs.map(im=>({id:im.id,name:im.name,dataUrl:im.dataUrl,addedAt:im.addedAt}))};
-          const written=await writeDriveFile(null, imgPayload, imgName);
-          if(!written||!written.id) throw new Error('이미지 파일 ID 확인 실패');
-          if(imgFileIds) imgFileIds.add(written.id);
-          const newStamp=(typeof rgDriveFileStamp==='function'?rgDriveFileStamp(written):'')||'';
-          if(newStamp){meta.imageStamp=newStamp;if(imgStamps)imgStamps.set(written.id,newStamp);}
-          meta.imageFileId=written.id; mainCards.push(meta); uploaded++;
-        }catch(e){
-          imgErrors++; meta.imageFileId=''; meta.imageUploadError=true; mainCards.push(meta);
+        const prefix=loraImgFileName(card.id).replace(/\.json$/,'')+'_'+loraContentHash(sig)+'_';
+        const imgPayload={version:1,kind:'lora-lab-card-images',cardId:card.id,images:imgs};
+        phase='재개 기록 확인';
+        const hashes=await loraCheckpointHashes(imgs);
+        let done=null;
+        for(const entry of checkpoints.candidates(card.id)){
+          if(entry.sig!==sig||reserved.has(entry.id)||typeof entry.name!=='string'||!entry.name.startsWith(prefix))continue;
+          const proof=await loraCheckpointProof(entry,hashes);
+          if(proof&&entry.proof){
+            if(entry.proof!==proof)continue;
+          }else{
+            // WebCrypto가 없는 환경에서는 파일 본문과 최신 버전을 직접 확인한다.
+            const data=await readDriveFile(entry.id,undefined,true);
+            if(!rgJsonEqual(data,imgPayload)||await rgReadFileStamp(entry.id,true)!==entry.stamp)continue;
+          }
+          done=entry;break;
         }
+        if(done){
+          meta.imageFileId=done.id;meta.imageStamp=done.stamp;reserved.add(done.id);
+          found.push({file:done,card:activeCard});
+          mainCards.push(meta);resumed++;continue;
+        }
+        phase='Drive의 미기록 이미지 확인';
+        const match=await findLoraUploadedFile(candidates.get(prefix),imgPayload,excluded);
+        if(match){
+          excluded.add(match.id);
+          const entry={...match,cardId:card.id,sig};
+          phase='확인한 이미지의 재개 정보 기록';
+          entry.proof=await loraCheckpointProof(entry,hashes);
+          await checkpoints.add(entry);
+          meta.imageFileId=match.id;meta.imageStamp=match.stamp;
+          found.push({file:match,card:activeCard});
+          mainCards.push(meta);recovered++;recorded++;continue;
+        }
+        // 변경된 이미지는 이전 슬롯의 이미지 파일을 덮어쓰지 않도록 새 불변 파일로 저장한다.
+        const imgName=prefix+Date.now().toString(36)+'.json';
+        let written;
+        phase='이미지 업로드';
+        try{
+          written=await writeDriveFile(null,imgPayload,imgName);
+          if(!written?.id||written.name!==imgName)throw new Error('이미지 파일 확인 실패');
+        }catch(e){
+          failed(e);
+          if(e.status===401||e.status===429||/^(storageQuotaExceeded|userRateLimitExceeded|rateLimitExceeded)$/.test(e.reason||''))break;
+          continue;
+        }
+        const newStamp=rgDriveFileStamp(written);
+        uploaded++;
+        if(newCards.length<5)newCards.push(activeCard);
+        phase='업로드 결과 확인';
+        if(!newStamp)throw new Error('업로드한 이미지의 변경 정보를 확인하지 못해 재개 기록을 남길 수 없어.');
+        const entry={cardId:card.id,id:written.id,name:imgName,stamp:newStamp,sig};
+        phase='업로드 재개 정보 기록';
+        try{
+          entry.proof=await loraCheckpointProof(entry,hashes);
+          await checkpoints.add(entry);
+        }catch(e){throw new Error('방금 올린 카드의 재개 정보를 기록하지 못했어. '+e.message);}
+        recorded++;
+        meta.imageFileId=written.id;meta.imageStamp=newStamp;mainCards.push(meta);
       }
 
       // 이미지 업로드가 하나라도 실패하면 메인 파일을 새로 쓰지 않고 중단한다.
       // 로컬 원본과 기존 백업이 그대로 남으므로 데이터는 안전하다.
-      if(imgErrors>0){
-        setStatus(`이미지 ${imgErrors}개 카드 업로드에 실패해서 저장을 멈췄어.\n로컬 원본과 기존 백업은 그대로야. 잠시 후 다시 시도해줘.`,'err');
+      activeCard='';
+      if(failures.length){
+        setStatus(`이미지 ${failures.length}개 카드 업로드에 실패해서 저장을 멈췄어.\n${counts()}\n로컬 원본과 기존 백업은 그대로야. ${retryHint}\n\n${failures.join('\n\n')}`,'err');
         return;
       }
 
+      // 대량 확인 중 사라지거나 바뀐 파일을 메인에 연결하지 않는다. 카드마다 다시 받지 않고 목록으로 대조한다.
+      if(found.length){
+        setStatus('재사용할 이미지 최종 확인 중…\n'+counts(),'loading');
+        const latest=await listDriveFilesByPrefix('lora_lab_img_',true);
+        phase='재사용할 이미지 최종 확인';
+        for(const {file,card} of found){
+          activeCard=card;
+          if(latest.__files.get(file.id)?.name!==file.name||
+            (latest.__stamps.get(file.id)||await rgReadFileStamp(file.id,true))!==file.stamp)
+            throw new Error('확인 중 Drive 이미지가 변경되거나 사라졌어.');
+        }
+        activeCard='';
+      }
       const maxSlots=getDriveSlotMax();
       const currentSlot={savedAt:nowIso(),device:deviceName(),app:appLabel(),cards:mainCards};
       let stamp=origMainStamp;
       // 이미지 쓰기 또는 구형 이미지 확인을 거쳤다면 메인도 다시 확인한다.
-      if(!localLock||uploaded||(mainFile&&!prevSlots.length)||cards.some(c=>c.images.length&&!prevRef[c.id]?.imageStamp)){
+      if(!localLock||uploaded||resumed||recovered||(mainFile&&!prevSlots.length)||cards.some(c=>c.images.length&&!prevRef[c.id]?.imageStamp)){
         if(!localLock)commit=await acquireDriveCommit();
         checked=null;
         ({file:targetMainFile,slots:prevSlots,stamp,spare,files}=await driveMergeBeforeWrite(()=>listDriveFilesByName(mainName),targetMainFile,origMainStamp,prevSlots,maxSlots,spare));
@@ -544,7 +758,7 @@
       const payload={version:2,kind:'lora-lab-drive-slots-split',appFile:mainName,updatedAt:nowIso(),slots};
       if(plan.spare)payload.rotationSpare=plan.spare;
       const approx=byteSizeOfJson(payload);
-      setStatus(`메인 파일 저장 중...\n메인 크기: ${formatBytes(approx)} (이미지 제외)\n이미지 파일: 신규/갱신 ${uploaded} · 재사용 ${skipped}`,'loading');
+      setStatus(`메인 파일 저장 중...\n메인 크기: ${formatBytes(approx)} (이미지 제외)\n${counts()}`,'loading');
 
       mainStarted=true;
       const {written:writtenMain,rb,note}=await publishDriveSlots(commit,mainName,targetMainFile,plan,payload,checked);
@@ -562,13 +776,27 @@
       }
       const verifyMsg=`\n검증 OK · 카드 ${rbCards.length}개 · 이미지 참조 ${refCount}개 일치`;
 
-      setStatus(`Drive 저장 완료! (분리 저장)\n메인: ${writtenMain.name}\n슬롯: ${slots.length}개 · 메인 ${formatBytes(approx)}${verifyMsg}${note}`,'ok');
+      let cleanupNote='';
+      try{await checkpoints.finish(rbCards);}
+      catch(_){cleanupNote='\n저장은 완료됐지만 재개 기록은 정리하지 못했어. 다음 저장 때 다시 시도할게.';}
+      const added=uploaded&&uploaded<=newCards.length?'\n이번에 올린 카드\n'+newCards.join('\n'):'';
+      setStatus(`Drive 저장 완료! (분리 저장)\n${counts()}${added}\n메인: ${writtenMain.name}\n슬롯: ${slots.length}개 · 메인 ${formatBytes(approx)}${verifyMsg}${note}${cleanupNote}`,'ok');
       safeToast('☁️ Drive 분리 저장 완료');
     }catch(e){
-      setStatus('Drive 저장 실패: '+(e.message||e)+(mainStarted?'\n백업 목록에서 저장 결과를 확인해줘.':'\n기존 슬롯은 변경하지 않았어.'),'err');
+      if(activeCard)failed(e);
+      setStatus('Drive 저장 실패'+(activeCard?'':': '+loraFailureReason(e))+(mainStarted?'\n백업 목록에서 저장 결과를 확인해줘.':'\n기존 슬롯은 변경하지 않았어.')+
+        (uploaded||resumed||recovered||activeCard?'\n'+counts()+'\n'+retryHint:'')+
+        (failures.length?'\n\n'+failures.join('\n\n'):''),'err');
     }finally{
+      checkpoints?.close();
       if(commit)await commit.release();
       loraDriveBusy=false;
+      const log=q('#lora-drive-last-errors');
+      if(log&&failures.length){
+        log.querySelector('summary').textContent='최근 카드 실패 내역 · '+failures.length+'개 · '+new Date().toLocaleString('ko-KR');
+        log.querySelector('div').textContent=failures.join('\n\n');
+        log.open=false;log.hidden=false;
+      }
     }
   }
 
@@ -4238,6 +4466,18 @@
     q('.drive-sync-close').onclick=closeModal;
     q('#drive-connect-btn').onclick=connectDrive;
     q('#drive-upload-btn').onclick=uploadDriveSlot;
+    if(isLoRALabApp()){
+      // 최근 실패 내역은 창을 닫았다 다시 열어도 볼 수 있게 이 페이지 안에서만 유지한다.
+      const log=document.createElement('details');
+      log.id='lora-drive-last-errors';log.className='drive-more-slots';log.hidden=true;
+      const summary=document.createElement('summary'),body=document.createElement('div');
+      body.className='drive-sync-status err';
+      body.style.cssText='max-height:32vh;overflow:auto;overflow-wrap:anywhere';
+      log.append(summary,body);
+      const status=q('#drive-sync-status');
+      status.style.cssText='max-height:40vh;overflow:auto;overflow-wrap:anywhere';
+      status.after(log);
+    }
     if(isResultGalleryApp()){
       const diagnose=document.createElement('button');diagnose.type='button';diagnose.className='drive-sub';
       diagnose.id='rg-drive-diagnose-btn';diagnose.textContent='저장 문제 진단';
@@ -4253,13 +4493,22 @@
     }
 
     q('#drive-load-btn').onclick=listDriveSlots;
-    q('#drive-forget-btn').onclick=()=>{
+    q('#drive-forget-btn').onclick=async()=>{
       clearInterruptedRestore();
       clearDriveParts();
       driveListingCache.clear();
       verifiedDriveCopies.clear();
       try{localStorage.removeItem(DRIVE_CLIENT_KEY);}catch(_){} accessToken=''; tokenClient=null; setStatus('Drive 설정을 지웠어. 기본 Client ID로 되돌렸어.','ok');
       q('#drive-client-id').value=DEFAULT_DRIVE_CLIENT_ID||'';
+      if(!isLoRALabApp()&&!isResultGalleryApp()){
+        standardPending.clear();
+        let db;
+        try{
+          db=await openDriveResumeStore(standardResumeDB());
+          await db.transact('readwrite',s=>s.clear());
+        }catch(_){setStatus('설정은 지웠지만 이 앱의 업로드 재개 정보를 지우지 못했어.','err');}
+        finally{db?.close();}
+      }
     };
   }
 
@@ -4439,6 +4688,7 @@
       const err=await res.json().catch(()=>({error:{message:res.statusText}}));
       const e=new Error(err.error?.message || String(res.status));
       e.status=res.status;
+      if(loraDriveBusy)e.reason=err.error?.errors?.[0]?.reason||err.error?.status||'';
       if(rgNetStats&&(res.status===403||res.status===429)){
         e.reason=err.error?.errors?.[0]?.reason;
         const after=res.headers?.get?.('Retry-After');
@@ -4747,24 +4997,27 @@
 
   // 접두사로 시작하는 파일들을 한 번에(페이지네이션 포함) 조회해 {파일명: id} 맵으로 돌려준다.
   // 카드마다 개별 검색하던 걸 1회 조회로 줄이고, 중단 후 재저장 시 중복 생성을 막는다.
-  async function listDriveFilesByPrefix(prefix){
-    const stamps=new Map();
+  async function listDriveFilesByPrefix(prefix,forLoraSave=false){
+    const stamps=new Map(),byId=new Map();
     const map={};
     const safe=String(prefix).replace(/'/g,"\\'");
     let pageToken='';
     do{
       const params=new URLSearchParams({
         spaces:'appDataFolder',
-        fields:'nextPageToken,incompleteSearch,files(id,name,version,md5Checksum,size)',
+        fields:'nextPageToken,incompleteSearch,files(id,name,version,md5Checksum,size'+(forLoraSave?',sha256Checksum':'')+')',
         q:`name contains '${safe}' and 'appDataFolder' in parents and trashed=false`,
         pageSize:'1000'
       });
       if(pageToken) params.set('pageToken',pageToken);
-      const res=await driveFetch(DRIVE_API+'?'+params.toString());
+      const res=await driveFetch(DRIVE_API+'?'+params.toString(),forLoraSave?{cache:'no-store'}:undefined);
       const data=await res.json();
       if(data.incompleteSearch)throw new Error('Drive 이미지 파일 목록이 불완전해 작업을 중단했어.');
+      if(forLoraSave&&!Array.isArray(data.files))throw new Error('Drive 이미지 목록의 파일 정보를 확인하지 못했어.');
       (data.files||[]).forEach(f=>{
+        if(forLoraSave&&(!f?.id||!f.name))throw new Error('Drive 이미지 목록에 이름 또는 ID가 빠져 있어.');
         if(!f||!f.name||f.name.indexOf(prefix)!==0)return;
+        if(forLoraSave)byId.set(f.id,f);
         if(!(f.name in map))map[f.name]=f.id;
         const st=typeof rgDriveFileStamp==='function'?rgDriveFileStamp(f):'';
         if(st)stamps.set(f.id,st);
@@ -4772,6 +5025,7 @@
       pageToken=data.nextPageToken||'';
     }while(pageToken);
     Object.defineProperty(map,'__stamps',{value:stamps,enumerable:false});
+    if(forLoraSave)Object.defineProperty(map,'__files',{value:byId,enumerable:false});
     return map;
   }
 
@@ -4831,16 +5085,181 @@
     finally{genericDriveBusy=false;}
   }
 
-  async function saveStandardDriveSlots(localLock){
-    let commit;
+  // 일반 앱은 슬롯을 JSON 파일 하나로 저장한다. 재시도할 때 계정과 앱을 먼저 구분하고
+  // 원본·대상 버전 및 직렬화한 전체 내용까지 같은 경우에만 Drive가 받은 위치를 묻는다.
+  const standardResumeDB=()=>appFileName()+'.driveUpload.db';
+  const standardPending=new Map();
+  const standardChunkSize=1024*1024;
+  // 세션 주소가 다른 계정·파일·내용의 기록에 섞이지 않도록 해당 조건과 함께 보호한다.
+  const standardSessionAAD=r=>new TextEncoder().encode(JSON.stringify([r.id,r.binding,r.hash,r.savedAt,r.updatedAt]));
+  async function sealStandardSession(record){
+    const {url,...row}=record;
+    const key=await crypto.subtle.generateKey({name:'AES-GCM',length:256},false,['encrypt','decrypt']);
+    const iv=crypto.getRandomValues(new Uint8Array(12));
+    const sealed=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:standardSessionAAD(row)},key,new TextEncoder().encode(url));
+    return {...row,key,iv,sealed};
+  }
+  async function standardUploadContext(){
+    const token=await ensureToken();
+    const about=await (await driveFetch('https://www.googleapis.com/drive/v3/about?fields=user(permissionId)',{cache:'no-store'})).json();
+    const user=about?.user?.permissionId;
+    if(!user||token!==accessToken)throw new Error('Drive 계정을 확인하지 못했어. 다시 연결해줘.');
+    const id=JSON.stringify([appFileName(),lastAuthClientId,user]);
+    let db,record;
+    // WebCrypto 미지원 시에는 전체 내용을 같은 창에서만 비교한다. 데이터나 OAuth 토큰은 DB에 남기지 않는다.
+    if(globalThis.crypto?.subtle){
+      try{
+        db=await openDriveResumeStore(standardResumeDB());
+        const row=await db.transact('readonly',s=>s.get(id));
+        if(row)try{
+          const bytes=await crypto.subtle.decrypt({name:'AES-GCM',iv:row.iv,additionalData:standardSessionAAD(row)},row.key,row.sealed);
+          record={...row,url:new TextDecoder().decode(bytes)};
+        }catch(_){ /* 손상된 기록은 사용하지 않고 새 세션을 열 때 교체한다. */ }
+      }catch(_){db?.close();db=null;}
+    }
+    record=standardPending.get(id)||record;
+    const check=()=>{
+      if(token!==accessToken)throw new Error('Drive 연결이 바뀌어 저장을 중단했어. 다시 연결해줘.');
+      if(activeDriveCommit)activeDriveCommit();
+    };
+    return {
+      id,token,check,record,
+      persistent:!!db&&!standardPending.has(id),
+      async keep(next){
+        check();
+        record=next;
+        if(db){
+          try{
+            const sealed=await sealStandardSession(next);
+            check();
+            await db.transact('readwrite',s=>s.put(sealed));
+            record=sealed;
+            this.persistent=true;standardPending.delete(id);return;
+          }
+          catch(_){this.persistent=false;}
+        }
+        check();
+        standardPending.set(id,next);
+      },
+      async finish(){
+        if(!record)return;
+        if(standardPending.get(id)===record)standardPending.delete(id);
+        if(db&&record.iv)await db.transact('readwrite',s=>{
+          const req=s.get(id);
+          req.onsuccess=()=>{if(String(req.result?.iv)===String(record.iv))s.delete(id);};
+        });
+      },
+      close:()=>db?.close()
+    };
+  }
+  // 세션 URI는 Google이 반환한 업로드 경로로만 제한한다.
+  function validStandardSession(url,endpoint){
     try{
+      const u=new URL(url);
+      return !u.username&&!u.password&&!u.hash&&u.origin+u.pathname===endpoint&&
+        u.searchParams.get('uploadType')==='resumable'&&!!u.searchParams.get('upload_id');
+    }catch(_){return false;}
+  }
+  async function standardFingerprint(payload){
+    const json=JSON.stringify(payload);
+    return globalThis.crypto?.subtle?rgSha256(json):json;
+  }
+  function standardOffset(response,total){
+    const range=response.headers.get('Range');
+    if(!range)return 0;
+    const m=/^bytes=0-(\d+)$/i.exec(range.trim());
+    const next=m?Number(m[1])+1:NaN;
+    if(!Number.isSafeInteger(next)||next<1||next>=total)throw new Error('Drive가 받은 위치를 확인하지 못했어.');
+    return next;
+  }
+  async function uploadStandardJSON(ctx,source,plan,commit,targetId,payload,name){
+    const endpoint=DRIVE_UPLOAD+(targetId?'/'+encodeURIComponent(targetId):'');
+    const binding=JSON.stringify([source?.id||'',plan.stamp,targetId,plan.previousStamp||'']);
+    const old=ctx.record,slot=payload.slots[0];
+    const request=async(url,method,headers,body)=>{
+      ctx.check();
+      let res;
+      try{
+        // PUT의 Location 없는 308은 전송 중간 응답이다. redirect:error는 이 응답까지 차단한다.
+        res=await fetch(url,{method,headers:{...headers,Authorization:'Bearer '+ctx.token},body,
+          redirect:method==='PUT'?'follow':'error',cache:'no-store',referrerPolicy:'no-referrer',
+          signal:typeof AbortSignal!=='undefined'&&AbortSignal.timeout?AbortSignal.timeout(DRIVE_COMMIT_TTL/2):undefined});
+      }catch(_){throw new Error('Drive 전송이 끊겼어.');}
+      if(res.redirected)throw new Error('Drive 전송 주소가 바뀌어 응답을 사용하지 않았어.');
+      if(res.status===401){
+        if(accessToken===ctx.token)accessToken='';
+        throw new Error('인증이 만료됐어. Drive 연결을 다시 눌러줘.');
+      }
+      if(!res.ok&&!(method==='PUT'&&[308,400,404,410].includes(res.status)))
+        throw new Error('Drive 전송 오류 ('+res.status+')');
+      return res;
+    };
+    // 긴 전송 중 다른 탭·기기가 백업 세대를 바꿨으면 마지막 PUT을 보내지 않는다.
+    async function checkDestination(){
+      if(commit)await commit.verify();
+      const files=await listDriveFilesByName(name,false,true);
+      const head=files[0],target=targetId&&files.find(f=>f.id===targetId);
+      if((head?.id||'')!==(source?.id||'')||(head&&rgDriveFileStamp(head)!==plan.stamp)||
+        (targetId&&(!target||rgDriveFileStamp(target)!==plan.previousStamp||
+          (commit&&await legacyDriveHeadId(name)===targetId))))
+        throw new Error('다른 창이나 기기에서 백업을 변경했어. 백업 목록을 확인해줘.');
+      ctx.check();
+    }
+    const jsonType='application/json';
+    let url='',offset=0,hash;
+    const put=(range,body)=>request(url,'PUT',{'Content-Type':jsonType,'Content-Range':'bytes '+range},body);
+    const savedAt=slot.savedAt,updatedAt=payload.updatedAt;
+    if(old?.binding===binding&&old.id===ctx.id&&validStandardSession(old.url,endpoint)&&
+      Number.isFinite(Date.parse(old.savedAt))&&Number.isFinite(Date.parse(old.updatedAt))){
+      slot.savedAt=old.savedAt;payload.updatedAt=old.updatedAt;
+      hash=await standardFingerprint(payload);
+      if(hash===old.hash)url=old.url;
+      else{slot.savedAt=savedAt;payload.updatedAt=updatedAt;hash=null;}
+    }
+    const blob=new Blob([JSON.stringify(payload)],{type:jsonType}),total=blob.size;
+    if(url){
+      setStatus('중단된 업로드 확인 중…','loading');
+      const probe=await put('*/'+total,new Blob([]));
+      if(probe.ok)return probe.json();
+      if(probe.status===308)offset=standardOffset(probe,total);
+      else url=''; // 만료된 세션
+    }
+    if(!url){
+      hash=hash||await standardFingerprint(payload);
+      const meta=targetId?{}:{name,parents:['appDataFolder'],mimeType:jsonType};
+      const init=await request(endpoint+'?uploadType=resumable&fields=id,name,modifiedTime,version,md5Checksum,size',
+        targetId?'PATCH':'POST',{'Content-Type':'application/json; charset=UTF-8',
+          'X-Upload-Content-Type':jsonType,'X-Upload-Content-Length':String(total)},JSON.stringify(meta));
+      url=init.headers.get('Location');
+      if(!validStandardSession(url,endpoint))throw new Error('Drive의 이어쓰기 주소를 확인하지 못했어.');
+      await ctx.keep({id:ctx.id,url,binding,savedAt:slot.savedAt,updatedAt:payload.updatedAt,hash});
+    }
+    ctx.resumed=offset;
+    for(;;){
+      const end=Math.min(offset+standardChunkSize,total);
+      if(end===total)await checkDestination();
+      setStatus((ctx.resumed?'Drive 이어서 저장 중':'Drive 저장 중')+' · '+formatBytes(offset)+' / '+formatBytes(total)+
+        (ctx.persistent?'':'\n이 창에서만 이어서 저장할 수 있어.'),'loading');
+      const res=await put(offset+'-'+(end-1)+'/'+total,blob.slice(offset,end,jsonType));
+      if(res.ok)return res.json();
+      if(res.status!==308)throw new Error('Drive 업로드 세션을 다시 확인해야 해.');
+      const next=standardOffset(res,total);
+      if(next<=offset||next>end)throw new Error('Drive가 받은 위치가 예상 범위를 벗어났어.');
+      offset=next;
+    }
+  }
+
+  async function saveStandardDriveSlots(localLock){
+    let commit,ctx;
+    try{
+      ctx=await standardUploadContext();
       let {files,checked}=localLock?await listDriveCopiesForSave(appFileName()):{};
       const file=localLock?files[0]:await findDriveFile();
       const maxSlots=getDriveSlotMax();
       let targetFile=file;
       const origStamp=await driveMainStamp(targetFile,true);
       const currentSlot={savedAt:nowIso(),device:deviceName(),app:appLabel(),state:getStateForDrive()};
-      let slots=[],spare=null;
+      let slots=[],spare=null,previous;
 
       if(maxSlots>1 && file){
         try{
@@ -4850,6 +5269,7 @@
             if(!ok){setStatus('저장을 취소했어. 기존 Drive 백업은 그대로야.','err');return;}
             slots=[];
           }else{
+            previous=old;
             slots=old.slots;
             spare=driveRotationSpare(old,appFileName());
           }
@@ -4861,6 +5281,20 @@
           if(!ok){setStatus('저장을 취소했어. 기존 Drive 백업은 그대로야.','err');return;}
           slots=[];
         }
+      }
+      // 최종 PUT 응답만 끊겼으면 이미 저장된 전체 내용과 현재 상태를 확인해 중복 슬롯을 만들지 않는다.
+      const pending=ctx.record;
+      if(pending&&previous&&slots[0]?.savedAt===pending.savedAt&&
+        rgJsonEqual(slots[0],{...currentSlot,savedAt:pending.savedAt})&&await standardFingerprint(previous)===pending.hash){
+        const latest=(await listDriveFilesByName(appFileName(),false,true))[0];
+        ctx.check();
+        if(latest?.id!==file.id||rgDriveFileStamp(latest)!==origStamp)
+          throw new Error('저장 결과 확인 중 백업이 변경됐어. 목록을 확인해줘.');
+        let cleanup='';
+        try{await ctx.finish();}catch(_){cleanup='\n재개 기록을 정리하지 못했어.';}
+        setStatus('Drive 저장 완료!\n중단 전에 저장된 백업을 확인했어. 다시 전송하지 않았어.'+cleanup,'ok');
+        safeToast('☁️ Drive 저장 완료');
+        return;
       }
       // 새 슬롯을 맨 앞에 추가하고, 앱별 최대 슬롯 수만큼만 보존한다.
       let stamp=origStamp;
@@ -4877,10 +5311,15 @@
       const approx=byteSizeOfJson(payload);
       setStatus(`Drive 업로드 준비 중...\n예상 저장 크기: ${formatBytes(approx)}\n슬롯: ${slots.length}개${isLoRALabApp()?' · LoRA Lab은 용량 보호를 위해 최신 2슬롯만 보존':''}`,'loading');
 
-      const {written,note}=await publishDriveSlots(commit,appFileName(),targetFile,plan,payload,checked);
-      setStatus(`Drive 저장 완료!\n파일: ${written.name}\n슬롯: ${slots.length}개\n저장 크기: ${formatBytes(approx)}${note}`, 'ok');
+      const write=(id,data,name)=>uploadStandardJSON(ctx,targetFile,plan,commit,id,data,name);
+      const {written,note}=await publishDriveSlots(commit,appFileName(),targetFile,plan,payload,checked,write);
+      let extra=ctx.resumed?'\n중단 전 전송 재사용 '+formatBytes(ctx.resumed):'';
+      try{await ctx.finish();}catch(_){extra+='\n저장은 완료됐지만 재개 기록을 정리하지 못했어.';}
+      setStatus(`Drive 저장 완료!\n파일: ${written.name}\n슬롯: ${slots.length}개\n저장 크기: ${formatBytes(approx)}${extra}${note}`, 'ok');
       safeToast('☁️ Drive 저장 완료');
-    }finally{if(commit)await commit.release();}
+    }catch(e){
+      throw new Error((e.message||e)+'\n같은 '+(ctx?.persistent?'브라우저':'창')+'에서 ‘Drive에 저장’을 다시 누르면 이어서 저장할 수 있는지 확인해.');
+    }finally{ctx?.close();if(commit)await commit.release();}
   }
 
   function appendDriveSlots(slots,labelPrefix,listStartRev){
