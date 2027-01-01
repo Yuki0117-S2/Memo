@@ -242,6 +242,18 @@ body.lb-open{overflow:hidden}
 .confirm-num input{width:72px;background:var(--bg2);border:.5px solid var(--border2);border-radius:var(--radius-sm);color:var(--text);font-size:13px;padding:6px 8px;outline:0;font-family:inherit}
 .confirm-num input:focus{border-color:var(--accent)}
 .confirm-num .cn-hint{color:var(--text3);font-size:11px}
+/* 이미지 추가 시 기존 카드 선택. 후보가 늘어도 하단 버튼과 입력 위치는 유지한다. */
+#confirm-target:not([hidden]){display:flex;align-items:center;gap:7px;flex:none;min-width:0;height:33px}
+#ct-name{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:14px}
+#confirm-target button{flex:none;padding:7px 10px;font-size:12px}
+#ct-count{font-size:12px;color:var(--text2);font-variant-numeric:tabular-nums;white-space:nowrap}
+.confirm-modal:has(#confirm-target:not([hidden])){gap:12px}
+#confirm-target:not([hidden])~#confirm-visual{min-height:0;overflow-wrap:anywhere}
+@media(max-height:620px),(max-width:490px){
+  .confirm-modal:has(#confirm-target:not([hidden])){padding:14px;gap:9px;max-height:calc(100dvh - 40px)}
+  #confirm-target:not([hidden])~.confirm-btn-row{flex-wrap:wrap;gap:5px}
+  #confirm-target:not([hidden])~.confirm-btn-row button{font-size:12px;padding:8px}
+}
 /* === patch: sticky detail / edit overlay (lora_lab 이식) === */
 /* PC 넓은 화면: 상세 패널이 스크롤을 따라옴 */
 @media(min-width:1121px){
@@ -676,6 +688,12 @@ img{-webkit-user-drag:none}
 </div>
 <div id="confirm-overlay">
   <div class="confirm-modal">
+    <div id="confirm-target" hidden>
+      <strong id="ct-name" aria-live="polite"></strong>
+      <button type="button" class="cm-btn cm-ghost" id="ct-prev" aria-label="이전 카드" hidden>‹ 이전</button>
+      <span id="ct-count" role="status"></span>
+      <button type="button" class="cm-btn cm-ghost" id="ct-next" aria-label="다음 카드" hidden>다음 ›</button>
+    </div>
     <div class="confirm-message" id="confirm-message"></div>
     <div id="confirm-visual" style="display:none"></div>
     <div class="confirm-num" id="confirm-num" style="display:none"><label for="confirm-num-input" id="confirm-num-label"></label><input type="number" id="confirm-num-input" min="1" step="1"><span class="cn-hint" id="confirm-num-hint"></span></div>
@@ -806,8 +824,70 @@ function showModal(opts){
   rgModalQueue=job;
   return job;
 }
-function runModal({message,danger,confirmText,cancelText,thirdText,alert,visualHTML,numberInput}){return new Promise(resolve=>{const ov=$('#confirm-overlay'),msgEl=$('#confirm-message'),okBtn=$('#confirm-ok'),cancelBtn=$('#confirm-cancel'),thirdBtn=$('#confirm-third');msgEl.textContent=message;const visEl=$('#confirm-visual');if(visEl){visEl.innerHTML=visualHTML||'';visEl.style.display=visualHTML?'':'none';}const numEl=$('#confirm-num'),numIn=$('#confirm-num-input');if(numEl&&numIn){if(numberInput){$('#confirm-num-label').textContent=numberInput.label||'장수';$('#confirm-num-hint').textContent=numberInput.hint||'';numIn.min=1;numIn.max=numberInput.max||1;numIn.value=numberInput.value!=null?numberInput.value:(numberInput.max||1);numEl.style.display='';}else{numEl.style.display='none';}}function pickNum(){if(!numberInput)return true;const mx=Math.max(1,numberInput.max||1);let n=parseInt(numIn.value,10);if(!Number.isFinite(n))n=mx;return Math.min(mx,Math.max(1,n));}okBtn.textContent=confirmText||'확인';okBtn.className='cm-btn '+(danger?'cm-danger':'cm-accent');cancelBtn.textContent=cancelText||'취소';cancelBtn.style.display=alert?'none':'';if(thirdBtn){thirdBtn.textContent=thirdText||'';thirdBtn.style.display=(thirdText&&!alert)?'':'none';}ov.classList.add('open');okBtn.focus();let settled=false;function done(val){if(settled)return;settled=true;if(val===true)val=pickNum();closeCmvZoom();ov.classList.remove('open');if(visEl){visEl.innerHTML='';visEl.style.display='none';}if(numEl)numEl.style.display='none';okBtn.onclick=null;cancelBtn.onclick=null;if(thirdBtn){thirdBtn.onclick=null;thirdBtn.style.display='none';}ov.onclick=null;document.removeEventListener('keydown',onKey,true);resolve(val)}function onKey(e){if(e.key==='Enter'){e.preventDefault();e.stopImmediatePropagation();const act=document.activeElement;if(!alert&&act===cancelBtn)done(false);else if(!alert&&thirdBtn&&act===thirdBtn)done('third');else done(true)}else if(e.key==='Escape'){e.preventDefault();e.stopImmediatePropagation();done(alert?true:false)}}okBtn.onclick=()=>done(true);cancelBtn.onclick=()=>done(false);if(thirdBtn)thirdBtn.onclick=()=>done('third');ov.onclick=e=>{if(e.target===ov)done(alert?true:false)};document.addEventListener('keydown',onKey,true)})}
-function showConfirm(message,opts={}){return showModal({message,danger:opts.danger,confirmText:opts.confirmText,cancelText:opts.cancelText,thirdText:opts.thirdText,visualHTML:opts.visualHTML,numberInput:opts.numberInput})}
+function runModal({message,danger,confirmText,cancelText,thirdText,alert,visualHTML,numberInput,onOpen}){
+  return new Promise(resolve=>{
+    const ov=$('#confirm-overlay'),msgEl=$('#confirm-message'),okBtn=$('#confirm-ok'),cancelBtn=$('#confirm-cancel'),thirdBtn=$('#confirm-third');
+    msgEl.textContent=message;
+    const visEl=$('#confirm-visual');
+    if(visEl){visEl.innerHTML=visualHTML||'';visEl.style.display=visualHTML?'':'none';}
+    const numEl=$('#confirm-num'),numIn=$('#confirm-num-input');
+    if(numEl&&numIn){
+      if(numberInput){
+        $('#confirm-num-label').textContent=numberInput.label||'장수';
+        $('#confirm-num-hint').textContent=numberInput.hint||'';
+        numIn.min=1;numIn.max=numberInput.max||1;
+        numIn.value=numberInput.value!=null?numberInput.value:(numberInput.max||1);
+        numEl.style.display='';
+      }else{numEl.style.display='none';}
+    }
+    function pickNum(){
+      if(!numberInput)return true;
+      const mx=Math.max(1,numberInput.max||1);
+      let n=parseInt(numIn.value,10);
+      if(!Number.isFinite(n))n=mx;
+      return Math.min(mx,Math.max(1,n));
+    }
+    okBtn.textContent=confirmText||'확인';
+    okBtn.className='cm-btn '+(danger?'cm-danger':'cm-accent');
+    cancelBtn.textContent=cancelText||'취소';
+    cancelBtn.style.display=alert?'none':'';
+    if(thirdBtn){thirdBtn.textContent=thirdText||'';thirdBtn.style.display=(thirdText&&!alert)?'':'none';}
+    // 대기열에서 실제로 열린 확인창에만 부가 UI와 작업을 연결한다.
+    const cleanup=onOpen?.(visEl);
+    ov.classList.add('open');okBtn.focus();
+    let settled=false;
+    function done(val){
+      if(settled)return;
+      settled=true;
+      if(val===true)val=pickNum();
+      cleanup?.();
+      closeCmvZoom();
+      ov.classList.remove('open');
+      if(visEl){visEl.innerHTML='';visEl.style.display='none';}
+      if(numEl)numEl.style.display='none';
+      okBtn.onclick=null;cancelBtn.onclick=null;
+      if(thirdBtn){thirdBtn.onclick=null;thirdBtn.style.display='none';}
+      ov.onclick=null;
+      document.removeEventListener('keydown',onKey,true);
+      resolve(val);
+    }
+    function onKey(e){
+      if(e.key==='Enter'){
+        e.preventDefault();e.stopImmediatePropagation();
+        const act=document.activeElement;
+        if(onOpen&&act?.matches('#confirm-target button')){if(!e.repeat)act.click();return;}
+        if(!alert&&act===cancelBtn)done(false);
+        else if(!alert&&thirdBtn&&act===thirdBtn)done('third');
+        else done(true);
+      }else if(e.key==='Escape'){e.preventDefault();e.stopImmediatePropagation();done(alert?true:false);}
+    }
+    okBtn.onclick=()=>done(true);cancelBtn.onclick=()=>done(false);
+    if(thirdBtn)thirdBtn.onclick=()=>done('third');
+    ov.onclick=e=>{if(e.target===ov)done(alert?true:false)};
+    document.addEventListener('keydown',onKey,true);
+  });
+}
+function showConfirm(message,opts={}){return showModal({message,danger:opts.danger,confirmText:opts.confirmText,cancelText:opts.cancelText,thirdText:opts.thirdText,visualHTML:opts.visualHTML,numberInput:opts.numberInput,onOpen:opts.onOpen})}
 function showAlert(message,opts={}){return showModal({message,alert:true,confirmText:opts.confirmText||'확인'})}
 
 /* 컬렉션: 기존 카드와 저장 형식을 유지하고 분류 정보만 추가한다. */
@@ -3559,6 +3639,110 @@ function expectedThumbHashes(img){
   const normHash=typeof rgNormHash==='function'?rgNormHash:(v=>typeof v==='string'&&/^[a-fA-F0-9]{64}$/.test(v)?v.toLowerCase():'');
   return [...new Set([img?.thumbKey,img?.rgThumbHash].map(normHash).filter(Boolean))];
 }
+// 같은 세션에서 반복 추가할 때 긴 NAI 프롬프트를 다시 파싱하지 않는다.
+// 메타 객체를 약하게 참조하므로 카드 삭제·복원 뒤에는 이전 항목을 붙잡지 않는다.
+let addNaiSignatures=new WeakMap(),addNaiRules='';
+/* 이번 추가 묶음에 필요한 서명만 모은다. 첫 일치까지만 즉시 찾고,
+   남은 카드는 확인창이 열려 있는 동안 짧게 나누어 읽는다. 그룹 간에 탐색 위치를 공유한다. */
+function addMergeSearch(groups){
+  const cards=groups.size?state.items.slice():[], matches=new Map(), naiVersions=new Set();
+  let comfy=false, cursor=0;
+  for(const sig of groups.keys()){
+    matches.set(sig,[]);
+    if(sig.startsWith('nai#'))naiVersions.add(sig.split('#',2)[1]);
+    else if(sig.startsWith('comfy#'))comfy=true;
+  }
+  if(naiVersions.size){
+    const rules=JSON.stringify([state.artistManual||[],state.artistAliases||{}]);
+    if(addNaiRules!==rules){addNaiSignatures=new WeakMap();addNaiRules=rules;}
+  }
+  function visit(){
+    const card=cards[cursor++], m=card?.meta;
+    if(!m)return;
+    const gen=m.gen||(String(m.source||'').startsWith('NovelAI')?'nai':(m.metaFound?'comfy':''));
+    // 버전이 다른 NAI의 긴 프롬프트와 필요 없는 Comfy 조합은 파싱하지 않는다.
+    if(gen==='nai'){
+      const version=naiVerFromModel(m.model)||'?';
+      if(!naiVersions.has(version))return;
+      let cached=addNaiSignatures.get(m);
+      if(!cached||cached.version!==version||cached.positive!==m.positive){
+        cached={version,positive:m.positive,sig:mergeSigOfItem(card)};
+        addNaiSignatures.set(m,cached);
+      }
+      matches.get(cached.sig)?.push(card);
+    }else if(gen==='comfy'&&comfy){
+      matches.get(mergeSigOfItem(card))?.push(card);
+    }
+  }
+  return {
+    find(sig){
+      const targets=matches.get(sig);
+      while(!targets.length&&cursor<cards.length)visit();
+      return targets;
+    },
+    get pending(){return cursor<cards.length;},
+    advance(){
+      const end=performance.now()+5;
+      while(cursor<cards.length){
+        visit();
+        if(performance.now()>=end)break;
+      }
+    }
+  };
+}
+async function confirmAddMerge(list,targets,search){
+  let index=0;
+  const names=list.slice(0,6).map(x=>'· '+x.fileName).join('\n')+(list.length>6?`\n... 외 ${list.length-6}장`:'');
+  const attach=await showConfirm(`같은 조합의 이미지 ${list.length}장을 이 카드에 이어서 붙일까?\n${names}`,{
+    confirmText:'붙이기',cancelText:'새 카드로',thirdText:'건너뛰기 (추가 안 함)',
+    numberInput:{label:'붙일 장수',max:list.length,hint:list.length>1?`/ ${list.length}장 · 앞에서부터 붙이고 나머지는 버려`:'/ 1장'},
+    onOpen(visual){
+      const bar=$('#confirm-target'),name=$('#ct-name'),count=$('#ct-count'),prev=$('#ct-prev'),next=$('#ct-next');
+      const incoming={label:`붙일 이미지 ${list.length}장`,color:'#BB6688',thumbs:list.map(x=>rgVisThumb(x,x.fileName))};
+      const prompts=list.map(x=>({label:x.fileName||'',color:'#BB6688',text:x.meta?.positive||''}));
+      const started=performance.now();
+      let timer,closed=false;
+      function updateControls(){
+        const n=targets.length;
+        prev.hidden=next.hidden=n<2;
+        const label=n>1?`${index+1} / ${n}${search.pending?'+':''}`:search.pending&&performance.now()-started>100?'다른 카드 찾는 중…':'';
+        if(count.textContent!==label)count.textContent=label;
+      }
+      function showTarget(i){
+        const card=targets[i],title=card.title||card.fileName||'(제목 없음)';
+        const html=mergeVisualHTML([
+          {label:'기존 카드 (대표+보조)',color:'#8888CC',thumbs:cardVisualThumbs(card)},incoming
+        ],[{label:`기존 카드 대표 · ${title}`,color:'#8888CC',text:card.meta?.positive||''},...prompts]);
+        index=i;
+        name.textContent=title;
+        name.title=title;
+        visual.innerHTML=html;visual.style.display='';visual.scrollTop=0;
+        updateControls();
+      }
+      function step(delta){
+        if(closed||cmvZoomPos>=0||targets.length<2)return;
+        showTarget((index+delta+targets.length)%targets.length);
+      }
+      function scan(){
+        if(closed)return;
+        search.advance();
+        // 후보 개수만 변할 때는 현재 미리보기와 열려 있는 확대창을 건드리지 않는다.
+        updateControls();
+        if(search.pending)timer=setTimeout(scan,0);
+      }
+      showTarget(0);
+      bar.hidden=false;
+      prev.onclick=()=>step(-1);next.onclick=()=>step(1);
+      if(search.pending)timer=setTimeout(scan,0);
+      return ()=>{
+        closed=true;clearTimeout(timer);
+        prev.onclick=next.onclick=null;
+        bar.hidden=true;name.textContent=name.title=count.textContent='';
+      };
+    }
+  });
+  return {attach,target:targets[index]};
+}
 async function addFiles(files){
   if(!rgBootLoaded||rgWriteLocked||addFilesBusy||importBusy||exactBusy||limitBusy||rgThumbBusy||window.rgDriveSaveBusy){toast('지금은 이미지를 추가할 수 없어 · 진행 중인 작업이 끝나거나 새로고침한 뒤 다시 시도해줘');return;}
   const arr=[...files].filter(f=>f && (f.type.startsWith('image/') || /\.(png|jpe?g|webp)$/i.test(f.name)));
@@ -3726,27 +3910,27 @@ async function addFiles(files){
     sigGroups.get(sig).push(ni);
   }
   let merged=0, discarded=0;
-  for(const [sig,list] of sigGroups){
-    const target=state.items.find(it=>mergeSigOfItem(it)===sig);
-    if(target){
-      const names=list.slice(0,6).map(x=>'· '+x.fileName).join('\n')+(list.length>6?`\n... 외 ${list.length-6}장`:'');
-      const attach=await showConfirm(`${list.length}장이 기존 카드 "${target.title||target.fileName}" 와 같은 조합이야.\n그림체가 맞는지 아래에서 눈으로 대조해봐.\n\n${names}\n\n이 카드에 이어서 붙일까?\n장수를 줄이면 앞에서부터 그만큼만 붙이고 나머지는 버려.`,{confirmText:'붙이기',cancelText:'새 카드로',thirdText:'건너뛰기 (추가 안 함)',visualHTML:mergeVisualHTML([
-        {label:'기존 카드 (대표+보조)',color:'#8888CC',thumbs:cardVisualThumbs(target)},
-        {label:`붙일 이미지 ${list.length}장`,color:'#BB6688',thumbs:list.map(x=>rgVisThumb(x,x.fileName))}
-      ],[{label:`기존 카드 대표 · ${target.title||target.fileName||''}`,color:'#8888CC',text:(target.meta&&target.meta.positive)||''},...list.map(x=>({label:x.fileName||'',color:'#BB6688',text:(x.meta&&x.meta.positive)||''}))]),numberInput:{label:'붙일 장수',max:list.length,hint:`/ ${list.length}장 · 앞에서부터`}});
-      if(attach==='third'){discarded+=list.length;continue;} // 이 조합은 이미 충분 → 이번 이미지들 버림
-      if(typeof attach==='number'){ // 붙이기 (숫자 입력칸이 있어 true 대신 장수가 돌아온다)
-        changedCardIds.add(target.id);
-        target.subs=target.subs||[];
-        list.slice(0,attach).forEach(x=>{target.subs.push(itemToSub(x));merged++;});
-        discarded+=list.length-attach; // 입력 장수 초과분은 버림
-        target.updatedAt=Date.now();
+  let search=addMergeSearch(sigGroups);
+  groups: for(const [sig,list] of sigGroups){
+    let targets=search.find(sig);
+    while(targets.length){
+      const {attach,target}=await confirmAddMerge(list,targets,search);
+      if(attach==='third'){discarded+=list.length;continue groups;}
+      if(typeof attach!=='number')break; // '새 카드로'는 아래의 기존 묶기 절차로
+      if(!state.items.includes(target)||mergeSigOfItem(target)!==sig){
+        // 확인 도중 대표가 바뀌거나 사라졌다면 다른 카드에 임의로 붙이지 않는다.
+        search=addMergeSearch(sigGroups);
+        targets=search.find(sig);
         continue;
       }
-      const r=await pushAsNewCards(list,singles); merged+=r.merged; discarded+=r.discarded; // '새 카드로'여도 2장 이상이면 묶을지 한 번 더 묻는다
-    } else {
-      const r=await pushAsNewCards(list,singles); merged+=r.merged; discarded+=r.discarded;
+      changedCardIds.add(target.id);
+      target.subs=target.subs||[];
+      list.slice(0,attach).forEach(x=>{target.subs.push(itemToSub(x));merged++;});
+      discarded+=list.length-attach;
+      target.updatedAt=Date.now();
+      continue groups;
     }
+    const r=await pushAsNewCards(list,singles); merged+=r.merged; discarded+=r.discarded;
   }
   for(const ni of singles){state.items.unshift(ni);ok++;}
   const listPosition=captureListPosition(changedCardIds);
@@ -5629,26 +5813,25 @@ async function exportHtml(items){
     const localDate=[date.getFullYear(),String(date.getMonth()+1).padStart(2,'0'),String(date.getDate()).padStart(2,'0')].join('-');
     const stars=n=>'★'.repeat(Math.max(0,Math.min(5,Number(n)||0)))+'☆'.repeat(5-Math.max(0,Math.min(5,Number(n)||0)));
     const statuses=uniq(items.map(it=>it.status||'보류'));
-    const darkTheme='color-scheme:dark;--bg:#16161C;--panel:#21212B;--bg2:#2B2B39;--text:#F2F1FC;--muted:#BBBBD0;--border:#434355;--accent:#BFBFFF;--tint:#35354F;--pink:#F0BFDB;--gold:#E9C098;--rose:#F39BBE;--code:#191920';
+    const darkTheme='color-scheme:dark;--bg:#16181d;--panel:#222528;--bg2:#2a2e32;--text:#fbfaf7;--muted:#c1c4c7;--border:#42474d;--mat:#303336;--accent:#e5e8ec;--tint:#373b40;--rose:#f2999f;--code:#1b1e20';
     const head=`<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <title>Result Gallery 내보내기 · ${esc(localDate)}</title>
 <style>
-:root{color-scheme:only light;--bg:#F5F5FA;--panel:#FFF;--bg2:#F7F7FC;--text:#29293B;--muted:#62627A;--border:#DFDFED;--accent:#55559F;--tint:#EEEEFC;--pink:#884D73;--gold:#895625;--rose:#A14368;--code:#F3F3F9}
+:root{color-scheme:only light;--bg:#f1f2f5;--panel:#fff;--bg2:#f6f7f9;--text:#24272b;--muted:#5b6065;--border:#d9dcdf;--mat:#ebecee;--accent:#364550;--tint:#eef0f2;--rose:#ac4e54;--code:#f5f6f7}
 :root[data-theme=dark]{${darkTheme}}
 @media(prefers-color-scheme:dark){:root:not([data-theme]){${darkTheme}}}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 system-ui,-apple-system,"Segoe UI","Malgun Gothic",sans-serif}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 "Segoe UI","Malgun Gothic",sans-serif}
 button,input,select,textarea{font:inherit;color:inherit}
 button,select,summary,label{cursor:pointer;touch-action:manipulation}
-button,select,header input[type=text]{border:1px solid var(--border);border-radius:10px;background:var(--bg2)}
+button,select,header input[type=text]{border:1px solid var(--border);border-radius:7px;background:var(--bg2)}
 :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
-header{position:sticky;top:0;z-index:5;display:grid;align-items:center;grid-template-columns:auto minmax(170px,1fr) auto auto;gap:10px 18px;background:var(--panel);border-bottom:1px solid var(--border);padding:12px 18px}
+header{position:sticky;top:0;z-index:5;display:grid;align-items:center;grid-template-columns:auto minmax(170px,1fr) auto auto;gap:10px 18px;background:var(--panel);border-bottom:1px solid var(--border);padding:14px 24px}
 .brand{min-width:0}
-h1{display:flex;align-items:center;gap:6px;font-size:17px;line-height:1.35;margin:0;letter-spacing:-.3px}
-h1 span{color:var(--accent)}
-.sub,#cnt{font-size:12px;color:var(--muted);letter-spacing:0}
-#cnt{font-weight:500;font-variant-numeric:tabular-nums}
+h1{display:flex;align-items:center;gap:12px;font:600 23px/1.2 Georgia,serif;margin:0;letter-spacing:-.04em}
+.sub,#cnt{font:12px/1.45 "Segoe UI","Malgun Gothic",sans-serif;color:var(--muted);letter-spacing:0}
+#cnt{font-weight:500;font-variant-numeric:tabular-nums;white-space:nowrap}
 header .export-search{position:relative;min-width:0}
 #q{display:block;width:100%;min-width:0;min-height:44px;padding:9px 44px 9px 12px;font-size:16px;line-height:24px}
 #q:placeholder-shown{padding-right:12px}
@@ -5662,46 +5845,56 @@ header label{display:flex;align-items:center;gap:5px;white-space:nowrap;color:va
 #st{max-width:148px}
 #fv{width:17px;height:17px;margin:0;accent-color:var(--accent)}
 #theme{color:var(--accent);background:var(--tint);font-weight:600}
-main{padding:16px 18px 40px;display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,360px),1fr));gap:16px;align-items:start}
-article{min-width:0;background:var(--panel);border:1px solid var(--border);border-radius:16px;overflow:hidden;display:flex;flex-direction:column;box-shadow:0 3px 12px #15152D08}
+main{padding:20px 24px 40px;display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,320px),1fr));gap:20px;align-items:start}
+article{min-width:0;background:var(--panel);border:1px solid var(--border);border-radius:6px;overflow:hidden;box-shadow:0 5px 14px #1a244408;container-type:inline-size}
 article[hidden]{display:none}
-.im{background:#101015;display:flex;align-items:center;justify-content:center;max-height:420px}
-.im img{max-width:100%;max-height:420px;object-fit:contain;display:block;cursor:zoom-in}
-.im .noimg{color:#C4C4D5;font-size:13px;padding:40px 0}
-.bd{padding:12px 14px 14px;display:flex;flex-direction:column;gap:8px;min-width:0;overflow-wrap:anywhere}
-.title-line{display:flex;align-items:center;gap:10px}
-h2{font-size:16px;line-height:1.4;margin:0;flex:1;min-width:0;letter-spacing:-.2px}
-.row{display:flex;flex-wrap:wrap;gap:5px;align-items:center;font-size:12px}
-.pill{border-radius:999px;padding:2px 9px;max-width:100%;background:var(--bg2);border:1px solid var(--border);color:var(--muted)}
-.pill.st{background:var(--tint);color:var(--accent);border-color:transparent;font-weight:600}
-.pill.sc{color:var(--gold)}.pill.fav{color:var(--rose)}.pill.tag{border-color:#DDAACC}.pill.gen{color:var(--pink);border-color:#DDAACC}
-.tags-mini{flex-wrap:nowrap;overflow:hidden}.tags-mini .pill{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex-shrink:0}
-.brief{font-size:13px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.card-details>summary{justify-content:center;color:var(--accent);gap:5px;font-weight:600}
+.im{margin:12px 12px 0;background:var(--mat);display:flex;align-items:center;justify-content:center;height:330px;height:clamp(260px,calc(100cqi - 12px),420px)}
+.im img{width:100%;height:100%;object-fit:contain;display:block;cursor:zoom-in}
+.im .noimg{color:var(--muted);font-size:13px;padding:20px;text-align:center}
+.bd{padding:12px 16px 2px;min-width:0;overflow-wrap:anywhere}
+.plate-no{display:flex;align-items:center;gap:8px;font:12px Georgia,serif;letter-spacing:.1em;color:var(--muted);margin:2px 0 4px;text-transform:uppercase}
+.plate-no::after{content:"";height:1px;background:var(--border);flex:1}
+.title-line{display:flex;align-items:center;gap:8px;min-width:0}
+h2{display:flex;align-items:center;min-width:0;flex:1;margin:0;font-size:14px;font-weight:650;letter-spacing:-.015em;line-height:1.3}
+.name-start,.name-end{white-space:pre;overflow:hidden;text-overflow:ellipsis}
+.name-start{min-width:0}.name-end{flex:none;max-width:80%}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:12px;color:var(--muted);min-width:0}
+.card-meta{margin:5px 0 10px}
+.pill{max-width:100%}
+.pill.st{color:var(--accent);font-weight:650}
+.pill.sc::before,.pill.gen::before{content:"";display:inline-block;height:10px;border-left:1px solid var(--border);margin-right:8px}
+.pill.fav{margin-left:auto;color:var(--rose);font-size:15px}
+.tags-mini{font-size:11.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-bottom:10px}
+.tag+.tag::before{content:"·";margin-right:8px}
+.brief{display:flex;align-items:center;flex-wrap:wrap;gap:4px 18px;font-size:12px;color:var(--muted);margin:9px 0 12px}
+.brief b{font-size:13px;color:var(--text);font-weight:650;margin-left:5px}
 summary::-webkit-details-marker{display:none}
-.card-details>summary::before{content:'▾'}.card-details[open]>summary::before{content:'▴'}
+.card-details>summary{justify-content:space-between;color:var(--accent);font-weight:650;padding:0 6px}
+.card-details>summary::after{content:"";width:7px;height:7px;border-bottom:1.5px solid;border-right:1.5px solid;transform:translateY(-2px) rotate(45deg);margin-right:4px}
+.card-details[open]>summary::after{transform:translateY(2px) rotate(225deg)}
 .card-details .when-open{display:none}.card-details[open]>summary .when-open{display:inline}.card-details[open]>summary .when-closed{display:none}
-.details-body{padding:12px;display:flex;flex-direction:column;gap:10px;border-top:1px solid var(--border);background:var(--panel)}
+.details-body{padding:12px 0;display:flex;flex-direction:column;gap:12px;border-top:1px solid var(--border);background:var(--panel)}
 #jump-nav{position:fixed;right:14px;bottom:84px;z-index:40;display:flex;flex-direction:column;gap:8px;opacity:0;pointer-events:none;transform:translateX(8px);transition:opacity .18s,transform .18s}
 #jump-nav.show,#jump-nav:has(button:focus-visible){opacity:1;pointer-events:auto;transform:none}
 #jump-nav button{width:44px;height:44px;border-radius:50%;background:var(--panel);color:var(--accent);box-shadow:0 4px 14px #11112724}
-dl{display:grid;grid-template-columns:minmax(72px,30%) minmax(0,1fr);gap:5px 8px;margin:0;font-size:13px}
-dt{color:var(--muted)}dd{margin:0}
-details{border:1px solid var(--border);border-radius:10px;background:var(--bg2);overflow:hidden}
+dl{display:grid;grid-template-columns:minmax(72px,30%) minmax(0,1fr);gap:6px 10px;margin:0;font-size:13px}
+dt{color:var(--muted)}dd{margin:0;min-width:0}
+details{border:1px solid var(--border);border-radius:6px;background:var(--bg2);overflow:hidden}
+details.card-details{border:0;border-top:1px solid var(--border);border-radius:0;background:transparent}
 summary{padding:4px 10px;min-height:44px;font-size:13px;color:var(--muted);display:flex;justify-content:space-between;align-items:center;list-style:none}
 summary b{color:var(--text)}
 pre{margin:0;padding:10px;white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.55 ui-monospace,Consolas,monospace;background:var(--code);border-top:1px solid var(--border);max-height:260px;overflow:auto}
-button.cp,.copy-name,#manual button{font-weight:600;font-size:13px;flex:none;padding:0 12px;min-height:36px;background:var(--tint);color:var(--accent);border-color:transparent}
-.copy-name{display:inline-flex;align-items:center;justify-content:center;gap:7px}
-.copy-name::before{content:'';width:9px;height:11px;border:1.5px solid;border-radius:2px;box-shadow:-3px -3px 0 -1px var(--tint),-3px -3px 0 0 currentColor;transform:translate(1px,1px)}
-button:disabled{cursor:default;color:var(--muted);background:var(--bg2)}
-@media(hover:hover){button.cp:hover,.copy-name:enabled:hover,#jump-nav button:hover,.card-details>summary:hover,#manual button:hover{background:var(--accent);color:var(--panel)}}
-.notes{font-size:14px;color:var(--muted);white-space:pre-wrap;border-left:3px solid #CCAA88;padding-left:10px}
+button.cp,#manual button{font-weight:600;font-size:13px;flex:none;padding:0 12px;min-height:36px;background:var(--tint);color:var(--accent);border-color:transparent}
+.copy-name{display:grid;place-items:center;width:34px;height:34px;flex:none;line-height:1;font-size:16px;padding:0;background:transparent;border:0;border-radius:8px}
+.copy-name:disabled{opacity:.45;cursor:default}
+@media(hover:hover){button.cp:hover,.copy-name:enabled:hover,#jump-nav button:hover,.card-details>summary:hover,#manual button:hover{background:var(--tint);box-shadow:inset 0 0 0 1px var(--accent)}}
+.notes{font-size:14px;color:var(--muted);white-space:pre-wrap;border-left:3px solid var(--border);padding-left:10px}
 #lb{position:fixed;inset:0;background:rgba(0,0,0,.92);display:none;align-items:center;justify-content:center;flex-direction:column;z-index:50;cursor:zoom-out;padding:10px 10px max(10px,env(safe-area-inset-bottom));gap:12px}
 html.lb-open,html.lb-open body{overflow:hidden;overscroll-behavior:none}
 #lb.on{display:flex;overscroll-behavior:contain}#lb img{max-width:100%;max-height:100%;min-height:0;object-fit:contain}
 .lb-tools{flex:none;display:flex;align-items:center;gap:8px;cursor:default}
 .lb-tools button,#manual button{min-height:44px;padding:0 16px}
+#lb-copy{width:44px;height:44px;padding:0;background:var(--panel)}#lb-copy:enabled:hover{background:var(--tint)}
 #toast{position:fixed;left:50%;bottom:calc(24px + env(safe-area-inset-bottom));transform:translateX(-50%);background:var(--text);color:var(--panel);font-size:14px;white-space:nowrap;padding:9px 16px;border-radius:999px;opacity:0;transition:opacity .2s;pointer-events:none;z-index:60}
 #toast.on{opacity:1}
 #lb.on+#toast{top:calc(16px + env(safe-area-inset-top));bottom:auto}
@@ -5716,10 +5909,10 @@ html.lb-open,html.lb-open body{overflow:hidden;overscroll-behavior:none}
   .filters{grid-column:2;grid-row:2}
   #theme{grid-column:2;grid-row:1;justify-self:end}
 }
-@media(max-width:720px),(pointer:coarse){button.cp,.copy-name{min-height:44px}}
+@media(max-width:720px),(pointer:coarse){button.cp{min-height:44px}.copy-name{width:44px;height:44px}}
 @media(max-width:720px){
   header{padding:8px 10px;gap:7px 6px}
-  h1{font-size:15px;flex-wrap:wrap;gap:2px 5px}
+  h1{font-size:20px;flex-wrap:wrap;gap:2px 6px}
   .sub{display:block;font-size:10.5px}
   .export-search,.filters{grid-column:1/-1}
   .filters{grid-row:3;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;gap:6px}
@@ -5727,15 +5920,16 @@ html.lb-open,html.lb-open body{overflow:hidden;overscroll-behavior:none}
   header select,header label{padding:0 5px}
   #q{font-size:16px}#q::placeholder{font-size:13px}
   main{grid-template-columns:minmax(0,1fr);padding:10px 10px 34px;gap:14px}
-  .im{height:min(94vw,clamp(265px,47vh,380px))}.im img{width:100%;height:100%;max-height:100%;object-fit:contain}
-  .bd,.details-body{padding:10px}
+  .im{margin:10px 10px 0;height:min(94vw,clamp(265px,47vh,380px))}
+  .bd{padding:10px 14px 2px}
   #jump-nav{right:8px;bottom:calc(68px + env(safe-area-inset-bottom))}
 }
 @media(max-width:400px){.full-date{display:none}.short-date{display:inline}}
+@media(max-width:355px){header select,header label{padding:0 2px;font-size:12px}.filters{gap:4px}}
 @media(max-height:500px){header{position:static}}
 </style></head><body>
 <header>
-<div class="brand"><h1><span>✦</span> Result Gallery <span id="cnt" aria-live="polite">${items.length}장</span></h1>
+<div class="brand"><h1>Result Gallery <span id="cnt" aria-live="polite">${items.length}장</span></h1>
 <span class="sub"><span class="full-date">${esc(date.toLocaleString('ko-KR'))} 내보냄</span><span class="short-date">${esc(localDate)} 내보냄</span> · 조회 전용</span></div>
 <div class="export-search"><input id="q" type="text" enterkeyhint="search" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="갤러리 검색" placeholder="제목·파일명·모델·프롬프트·태그·메모 검색"><button id="q-clear" type="button" aria-label="검색어 지우기" title="검색어 지우기" hidden>×</button></div>
 <div class="filters">
@@ -5766,6 +5960,7 @@ html.lb-open,html.lb-open body{overflow:hidden;overscroll-behavior:none}
 <main id="gallery">
 `;
     const parts=[head],chunks=[];
+    let order=0;
     for(const it of items){
       const m=it.meta||{};
       const q=[it.title,it.fileName,m.model,m.source,(m.loras||[]).map(l=>l.name).join(' '),m.positive,m.negative,(it.tags||[]).join(' '),it.notes,it.status].filter(Boolean).join(' ').toLowerCase();
@@ -5776,15 +5971,25 @@ html.lb-open,html.lb-open body{overflow:hidden;overscroll-behavior:none}
       const tags=(it.tags||[]).map(t=>`<span class="pill tag">${esc(t)}</span>`).join('');
       const gen=genOf(it),version=gen==='nai'?naiVerKey(it):'';
       const genLabel=gen==='nai'?'NAI'+(version&&version!=='기타'?' '+version:''):gen==='comfy'?'Comfy':'';
-      const brief=[m.steps!=null?'Steps '+m.steps:'',m.cfg!=null?'CFG '+m.cfg:'',m.naiCfgRescale!=null?'Rescale '+m.naiCfgRescale:''].filter(Boolean).join(' · ')||m.model||m.source||'설정 정보 없음';
+      const model=String(m.model||'').trim().replace(/\.(safetensors|ckpt)$/i,'');
+      const hasModel=model&&model!=='확인 불가';
+      const preview=hasModel?[model,...(it.tags||[]).filter(t=>t!==model&&t!==m.model)]:(it.tags||[]);
+      const settings=[['Steps',m.steps],['CFG',m.cfg],['Rescale',m.naiCfgRescale]];
+      const brief=settings.filter(([,v])=>v!=null).map(([k,v])=>`<span>${k}<b>${esc(v)}</b></span>`).join('')||(hasModel?'':esc(m.source||m.model||'설정 정보 없음'));
+      // 긴 파일명은 구분에 필요한 끝자리와 확장자를 남긴다. 복사할 때는 아래 표의 전체 파일명을 쓴다.
+      const heading=String(it.title||it.fileName||'제목 없음');
+      const tail=heading===it.fileName?heading.match(/.{1,8}\.[^.\s]{1,8}$/u):null;
+      const title=heading!==it.fileName?esc(heading):tail&&tail.index>0?`<span class="name-start">${esc(heading.slice(0,tail.index))}</span><span class="name-end">${esc(tail[0])}</span>`:`<span class="name-start">${esc(heading)}</span>`;
+      const copyLabel=it.fileName?'파일명 복사':'파일명 없음';
       parts.push(`<article data-q="${esc(q)}" data-st="${esc(it.status||'보류')}" data-sc="${Number(it.score)||0}" data-fav="${it.fav?1:0}">
 <div class="im">${img}</div>
 <div class="bd">
-<div class="title-line"><h2>${esc(it.title||it.fileName||'제목 없음')}</h2>
-<button type="button" class="copy-name"${it.fileName?'':' disabled'}>${it.fileName?'파일명 복사':'파일명 없음'}</button></div>
-<div class="row"><span class="pill st">${esc(it.status||'보류')}</span><span class="pill sc">${Number(it.score)>0?stars(it.score):'미평가'}</span>${genLabel?`<span class="pill gen">${esc(genLabel)}</span>`:''}${it.fav?'<span class="pill fav">♥ 즐겨찾기</span>':''}</div>
-${tags?`<div class="row tags-mini">${tags}</div>`:''}
-<div class="brief">${esc(brief)}</div>
+<div class="plate-no">No. ${String(++order).padStart(3,'0')}</div>
+<div class="title-line"><h2 title="${esc(heading)}">${title}</h2>
+<button type="button" class="copy-name" title="${copyLabel}" aria-label="${copyLabel}"${it.fileName?'':' disabled'}>📋</button></div>
+<div class="row card-meta"><span class="pill st">${esc(it.status||'보류')}</span><span class="pill sc">${Number(it.score)>0?stars(it.score):'미평가'}</span>${genLabel?`<span class="pill gen">${esc(genLabel)}</span>`:''}${it.fav?'<span class="pill fav" role="img" title="즐겨찾기" aria-label="즐겨찾기">♥</span>':''}</div>
+${preview.length?`<div class="tags-mini">${esc(preview.join(' · '))}</div>`:''}
+${brief?`<div class="brief">${brief}</div>`:''}
 <details class="card-details"><summary><span class="when-closed">정보 보기</span><span class="when-open">정보 접기</span></summary><div class="details-body">
 ${tags?`<div class="row">${tags}</div>`:''}
 <dl>${rows}</dl>
@@ -5799,7 +6004,7 @@ ${it.notes?`<div class="notes">${esc(it.notes)}</div>`:''}
     parts.push(`</main>
 <div id="jump-nav" aria-label="페이지 이동"><button type="button" id="jump-top" title="맨 위로" aria-label="맨 위로">▲</button><button type="button" id="jump-bottom" title="맨 아래로" aria-label="맨 아래로">▼</button></div>
 <div id="lb" role="dialog" aria-label="이미지 확대"><img alt="">
-<div class="lb-tools"><button type="button" id="lb-copy" class="copy-name">파일명 복사</button><button type="button" id="lb-close">닫기</button></div></div>
+<div class="lb-tools"><button type="button" id="lb-copy" class="copy-name" aria-label="파일명 복사" title="파일명 복사">📋</button><button type="button" id="lb-close">닫기</button></div></div>
 <div id="toast" role="status"></div>
 <dialog id="manual" aria-labelledby="manual-label"><strong id="manual-label">자동 복사가 차단됐어. 직접 복사해 줘.</strong>
 <textarea rows="4" readonly aria-label="복사할 내용"></textarea><form method="dialog"><button>닫기</button></form></dialog>
@@ -5880,7 +6085,7 @@ document.addEventListener('click',function(e){
   var im=e.target.closest('.im img');
   if(im){
     lbName=fileName(im.closest('article'));
-    lbCopy.disabled=!lbName;lbCopy.textContent=lbName?'파일명 복사':'파일명 없음';
+    lbCopy.disabled=!lbName;lbCopy.title=lbName?'파일명 복사':'파일명 없음';lbCopy.setAttribute('aria-label',lbCopy.title);
     opener=im;$('#lb img').src=im.src;lb.classList.add('on');
     document.documentElement.classList.add('lb-open');
     (lbCopy.disabled?$('#lb-close'):lbCopy).focus({preventScroll:true});
