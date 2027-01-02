@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="ko">
+<html lang="ko" data-studio="gallery">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -535,6 +535,8 @@ img{-webkit-user-drag:none}
 @media(max-width:520px){.collection-bar label{width:100%}.collection-bar select{flex:1;max-width:none}.collection-dialog{padding:12px}}
 
 </style>
+<link rel="stylesheet" href="./studio-theme.css">
+<script src="./studio-theme.js"></script>
 </head>
 <body>
 <div id="app">
@@ -6066,6 +6068,13 @@ async function exportHtml(items){
     const stars=n=>'★'.repeat(Math.max(0,Math.min(5,Number(n)||0)))+'☆'.repeat(5-Math.max(0,Math.min(5,Number(n)||0)));
     const statuses=uniq(items.map(it=>it.status||'보류'));
     const darkTheme='color-scheme:dark;--bg:#16181d;--panel:#222528;--bg2:#2a2e32;--text:#fbfaf7;--muted:#c1c4c7;--border:#42474d;--mat:#303336;--accent:#e5e8ec;--tint:#373b40;--rose:#f2999f;--code:#1b1e20';
+    // Only palette values are copied. The viewer keeps its own offline theme switch.
+    const studioColor=(tone,part,fallback)=>{
+      const color=document.documentElement.style.getPropertyValue('--studio-'+tone+'-'+part).trim();
+      return /^#[\da-f]{6}$/i.test(color)?color:fallback;
+    };
+    const studioDay='--ac:'+studioColor('light','ink','#42484c')+';--spot:'+studioColor('light','spot','#af3b0f')+';--paper:#f4f4f2;--paper-panel:#fff;--tint-base:#f5f6f4;--fg:#232525;--line:#cccfce;--ink-dim:#575e60;--mat:#eeefed;--alert:#a23943;--code:#f4f4f2';
+    const studioNight='--ac:'+studioColor('dark','ink','#d2d7dc')+';--spot:'+studioColor('dark','spot','#ff995f')+';--paper:#18191b;--paper-panel:#242628;--tint-base:#1e2022;--fg:#f5f4ef;--line:#44484b;--ink-dim:#c1c7c9;--mat:#191b1d;--alert:#ffa09d;--code:#17191b';
     const head=`<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <title>Result Gallery 내보내기 · ${esc(localDate)}</title>
@@ -6183,6 +6192,57 @@ html.lb-open,html.lb-open body{overflow:hidden;overscroll-behavior:none}
 @media(max-width:400px){.full-date{display:none}.short-date{display:inline}}
 @media(max-width:355px){header select,header label{padding:0 2px;font-size:12px}.filters{gap:4px}}
 @media(max-height:500px){header{position:static}}
+/* Studio viewer: standalone, no external network requests. */
+:root{${studioDay}}
+:root[data-theme=dark]{${studioNight}}
+@media(prefers-color-scheme:dark){:root:not([data-theme]){${studioNight}}}
+:root,:root[data-theme],:root:not([data-theme]){
+  --bg:var(--paper);--panel:var(--paper-panel);--bg2:var(--tint-base);--text:var(--fg);--accent:var(--ac);--border:var(--line);--muted:var(--ink-dim);--rose:var(--alert);
+  --tint:color-mix(in srgb,var(--accent) 8%,var(--panel));--mesh-color:color-mix(in srgb,var(--ac) 5.4%,transparent);
+  --mesh:linear-gradient(90deg,var(--mesh-color) 1px,transparent 1px),linear-gradient(var(--mesh-color) 1px,transparent 1px);
+}
+body{background-image:var(--mesh);background-size:20px 20px}
+header{box-shadow:inset 4px 0 var(--spot),0 4px 18px #10141a07;background:linear-gradient(105deg,var(--panel) 10%,transparent 64%),var(--mesh),var(--panel);background-size:100% 100%,16px 16px,16px 16px,100% 100%}
+button,select,header input[type=text],#manual,details{border-radius:4px}
+header input[type=text]{background:var(--panel)}
+#theme{color:var(--spot);background:color-mix(in srgb,var(--spot) 5%,var(--panel));border-color:color-mix(in srgb,var(--spot) 42%,var(--border))}
+#fv{accent-color:var(--spot)}
+article{position:relative;border-radius:4px;box-shadow:0 3px 9px #11141b08}
+article::before,article::after{content:"";pointer-events:none;position:absolute;inset:0;z-index:1;opacity:.86;--mark:linear-gradient(var(--accent),var(--accent));background:var(--mark) top left/12px 1.5px,var(--mark) top left/1.5px 12px,var(--mark) top right/12px 1.5px,var(--mark) top right/1.5px 12px;background-repeat:no-repeat}
+article::after{transform:rotate(180deg)}
+.im{background:var(--mat);outline:1px solid var(--border);outline-offset:-1px;border-radius:2px;overflow:hidden}
+.plate-no{color:var(--spot);position:relative;font-weight:600}
+.plate-no:after{background:linear-gradient(to right,var(--border) calc(100% - 64px),transparent calc(100% - 64px)),repeating-linear-gradient(to right,transparent 0 5px,var(--muted) 5px 6px) right center / 62px 3px no-repeat;height:1px}
+
+article:not(:first-child) .plate-no{background:repeating-linear-gradient(to right,var(--border) 0 1px,transparent 1px 5px) right 4px/60px 7px no-repeat}
+.card-details>summary:hover,.card-details[open]>summary{color:var(--spot);background:color-mix(in srgb,var(--spot) 6%,var(--panel))}
+.copy-name:hover{border-color:var(--spot)}
+:focus-visible{outline-color:var(--spot)}
+#manual{box-shadow:0 18px 56px #1417203d}
+#manual::backdrop{background:rgba(6,10,14,.61);backdrop-filter:blur(2px)}
+#lb{background:rgba(9,12,16,.94)}
+
+header .brand h1{color:var(--text)}
+header .brand #cnt{color:var(--spot)}
+article .im{background-color:var(--mat)}
+article .plate-no{letter-spacing:1.05px}
+.pill.st{color:var(--accent)}
+.pill.fav{color:var(--spot)}
+#theme{color:var(--spot)}
+#manual{border-radius:5px}
+
+@media (max-width:460px){}
+
+#manual{background:var(--panel);color:var(--text)}
+#manual button,#manual textarea{border-radius:3px}
+#lb{background:rgba(9,12,16,.93)}
+#lb .lb-tools button{background:var(--panel);color:var(--ac)}
+
+article:first-child .plate-no:after{background:linear-gradient(to right,var(--border) calc(100% - 65px),transparent calc(100% - 65px))}
+@supports ((mask:url("")) or (-webkit-mask:url(""))) {
+article:first-child .plate-no::before{content:"";position:absolute;bottom:1px;right:0;height:26px;width:71px;pointer-events:none;background:var(--ac);--mark-url:url("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%20160%2060%22%20width%3D%22160%22%20height%3D%2260%22%20aria-hidden%3D%22true%22%20focusable%3D%22false%22%20class%3D%22mp-bird%22%20fill%3D%22none%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%3E%3Cpath%20class%3D%22tp-guide%22%20d%3D%22M13%2033h25M32%2023v27M134%2035h22M146%2027v21M100%207h37%22%20stroke%3D%22%23000%22%20stroke-width%3D%220.78%22%20opacity%3D%220.42%22%20stroke-dasharray%3D%223%203%22%2F%3E%3Cpath%20class%3D%22tp-outline%22%20d%3D%22M56%2051.5Q53.2%2049%2055%2043Q53%2042%2052%2039.5Q54%2041%2056%2040Q57%2034.8%2060.4%2032C60.9%2021%2070%2013%2080%2013Q79%2011%2076%2010Q80.6%209.6%2083.8%2012Q86.2%209.9%2089.6%2010.6L87.8%2012.4C99%2013%20108%2020%20110.3%2030.9Q114%2033.3%20115%2037.8Q116.8%2038.5%20118.4%2036.4Q118%2039.9%20116.4%2041Q119%2047%20115.3%2051.5%22%20stroke%3D%22%23000%22%20stroke-width%3D%221.52%22%20%2F%3E%3Cpath%20class%3D%22tp-object%22%20d%3D%22M109.2%2028.5Q122%2022%20127.6%2015.1Q133%2010.6%20126.6%2021.5Q140.3%2011.6%20130.9%2022.7Q123.6%2030.1%20114.2%2034.9%22%20stroke%3D%22%23000%22%20stroke-width%3D%221.28%22%20%2F%3E%3Cpath%20class%3D%22tp-etch%22%20d%3D%22M113%2031Q120%2027.7%20126.6%2021.5%22%20stroke%3D%22%23000%22%20stroke-width%3D%220.97%22%20opacity%3D%221%22%2F%3E%3Cg%20transform%3D%22translate(81%2029.5)%20rotate(-6)%20scale(0.64%200.64)%22%3E%3Cg%20transform%3D%22translate(-10.45%200.1)%20rotate(-5)%20scale(1%201)%22%3E%3Cpath%20d%3D%22M-2.56-.3C-2.57-3.9%202.18-4.12%202.56-.63C3.26%203.88-2.25%204.63-2.56.4Z%22%20fill%3D%22%23000%22%20%2F%3E%3C%2Fg%3E%3Cg%20transform%3D%22translate(10.68%20-0.46)%20rotate(7)%20scale(1%201)%22%3E%3Cpath%20d%3D%22M-2.56-.3C-2.57-3.9%202.18-4.12%202.56-.63C3.26%203.88-2.25%204.63-2.56.4Z%22%20fill%3D%22%23000%22%20%2F%3E%3C%2Fg%3E%3Cg%20transform%3D%22translate(-0.1%203.7)%20rotate(0)%20scale(1%201)%22%3E%3Cpath%20d%3D%22M-3.3.94Q-.87-1.6.21-1.19Q1.1-1.1%203.21.8Q1.52%202.7.11%202.75Q-1.73%202.67-3.3.94Z%22%20fill%3D%22%23000%22%20%2F%3E%3Cpath%20class%3D%22tp-object%22%20d%3D%22M-4.35%201.3q1.1.4%202.6-.18M2.03%201q1.6.6%202.37.11%22%20stroke%3D%22%23000%22%20stroke-width%3D%221.28%22%20%2F%3E%3C%2Fg%3E%3Cg%20transform%3D%22translate(-14.42%205.75)%20rotate(0)%20scale(0.84%200.84)%22%3E%3Cpath%20class%3D%22tp-object%22%20d%3D%22M-3%20.1l-1.55%202.8M.85-.72l-1.91%203.6M4.5-.48%203%202.4%22%20stroke%3D%22%23000%22%20stroke-width%3D%221.28%22%20opacity%3D%22.81%22%2F%3E%3C%2Fg%3E%3Cg%20transform%3D%22translate(14.14%205.24)%20rotate(0)%20scale(0.84%200.84)%22%3E%3Cpath%20class%3D%22tp-object%22%20d%3D%22M-3%20.1l-1.55%202.8M.85-.72l-1.91%203.6M4.5-.48%203%202.4%22%20stroke%3D%22%23000%22%20stroke-width%3D%221.28%22%20opacity%3D%22.81%22%2F%3E%3C%2Fg%3E%3C%2Fg%3E%3Cpath%20class%3D%22tp-object%22%20d%3D%22M58%2051.5C58%2044%2071.6%2042%2074.3%2051.4Q72.7%2057%2067.7%2056Q65.1%2055.7%2066.7%2053Q58%2059%2058%2051.5M94.3%2051.4C96.4%2043.7%20111%2044%20111%2051.5Q108.5%2058.6%20102.5%2053.8Q103%2058.4%2098%2056.4Q94.7%2055%2094.3%2051.4%22%20stroke%3D%22%23000%22%20stroke-width%3D%221.28%22%20%2F%3E%3Cpath%20class%3D%22tp-etch%22%20d%3D%22M62%2051l3-1m39.3.4%203.1%201.2%22%20stroke%3D%22%23000%22%20stroke-width%3D%220.97%22%20opacity%3D%221%22%2F%3E%3Cpath%20class%3D%22tp-etch%22%20d%3D%22M3%2051.5H58M74.3%2051.5h20M111%2051.5h42M20%2048v7M142%2048v7%22%20stroke%3D%22%23000%22%20stroke-width%3D%220.97%22%20opacity%3D%220.8%22%2F%3E%3Cg%20transform%3D%22translate(36.5%2022)%20rotate(0)%20scale(1%201)%22%3E%3Cpath%20class%3D%22tp-etch%22%20d%3D%22M0-7Q.7-.7%206.5%200Q.7.7%200%207Q-.7.7-6.5%200Q-.7-.7%200-7Z%22%20stroke%3D%22%23000%22%20stroke-width%3D%220.97%22%20%2F%3E%3C%2Fg%3E%3Cg%20transform%3D%22translate(139%2040)%20rotate(0)%20scale(0.6428571428571429%200.6428571428571429)%22%3E%3Cpath%20class%3D%22tp-etch%22%20d%3D%22M0-7Q.7-.7%206.5%200Q.7.7%200%207Q-.7.7-6.5%200Q-.7-.7%200-7Z%22%20stroke%3D%22%23000%22%20stroke-width%3D%220.97%22%20%2F%3E%3C%2Fg%3E%3C%2Fsvg%3E");-webkit-mask:var(--mark-url) center/contain no-repeat;mask:var(--mark-url) center/contain no-repeat}
+@media(max-width:460px){article:first-child .plate-no::before{height:23px;width:64px}}
+}
 </style></head><body>
 <header>
 <div class="brand"><h1>Result Gallery <span id="cnt" aria-live="polite">${items.length}장</span></h1>

@@ -24,6 +24,13 @@ const ALLOWED_STATIC_FILES = new Set([
   'prompt_lens.html',
   'log_studio.html',
   'drive_sync.js',
+  // Studio presentation assets. Keep this an exact, single-file allowlist.
+  'studio-theme.css',
+  'studio-theme.js',
+  'studio-noto.woff2',
+  'studio-cascadia.woff2',
+  'studio-jetbrains.woff2',
+  'studio-fonts.txt',
   'favicon.ico'
 ]);
 
