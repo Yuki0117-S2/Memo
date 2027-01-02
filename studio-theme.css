@@ -977,3 +977,74 @@
   :is([data-studio=gallery],[data-studio=archive],[data-studio=idea],[data-studio=lab]) #gist-overlay .gist-modal > #gist-autosave-hint {grid-column:1;align-self:center}
   :is([data-studio=gallery],[data-studio=archive],[data-studio=idea],[data-studio=lab]) #gist-overlay #gist-autosave-hint + .gist-btn-row {grid-column:2}
 }
+
+/* 18 · Center the visible mark while keeping the original text and hit area.
+ * Only the paint changes. Print and forced colors retain the original glyph. */
+@media screen {
+  @supports selector(:where(*)) and selector(:is(*)) and (inset:0) and
+            (-webkit-text-fill-color:transparent) and (clip-path:polygon(0 0, 100% 0, 50% 100%)) {
+    @media (forced-colors:active) {
+      :root[data-studio] { --icon-text:currentColor; --icon-layer:none; }
+    }
+    /* Keep the existing positioning of the lightbox and thumbnail controls. */
+    :where(:root[data-studio]) :where(.back, .eo-close, .drive-sync-close, .searchbar #search-clear,
+        #clear-search, #clear-gallery-search, .lb-b#lb-close, .preset-chip .del,
+        .ce-sub-btn[data-sub-del], #jump-top, #jump-bottom),
+    :where(:root:is([data-studio="gallery"], [data-studio="archive"]) #detail-toggle) {
+      position:relative;
+    }
+    /* LoRA Lab sets this grid item to static !important on narrow screens. */
+    @media (max-width:760px) {
+      :root[data-studio="lab"] header .back { position:relative !important; }
+    }
+
+    :root[data-studio] :where(.back, .lb-nav, .cz-nav, .img-nav, .lb-close, .lb-b#lb-close, .cz-close,
+        .eo-close, .drive-sync-close, .searchbar #search-clear, #clear-search, #clear-gallery-search,
+        .preset-chip .del, .ce-sub-btn[data-sub-del], .rep-tile .remove-img, .sh-x, #jump-top, #jump-bottom),
+    :root:is([data-studio="gallery"], [data-studio="archive"]) #detail-toggle {
+      -webkit-text-fill-color:var(--icon-text, transparent);
+      text-shadow:none;
+    }
+    :root[data-studio] :where(.back, .lb-nav, .cz-nav, .img-nav, .lb-close, .lb-b#lb-close, .cz-close,
+        .eo-close, .drive-sync-close, .searchbar #search-clear, #clear-search, #clear-gallery-search,
+        .preset-chip .del, .ce-sub-btn[data-sub-del], .rep-tile .remove-img, .sh-x, #jump-top, #jump-bottom)::after,
+    :root:is([data-studio="gallery"], [data-studio="archive"]) #detail-toggle::after {
+      content:var(--icon-layer, ""); position:absolute; inset:0; margin:auto; pointer-events:none;
+      background:currentColor;
+      width:.435em; height:.435em;
+      clip-path:polygon(13% 0, 50% 37%, 87% 0, 100% 13%, 63% 50%, 100% 87%, 87% 100%, 50% 63%, 13% 100%, 0 87%, 37% 50%, 0 13%);
+    }
+    /* Preserve the lighter dialog stroke and the heavier small delete marks. */
+    :root[data-studio] .eo-close::after,
+    :root[data-studio]:not([data-studio="idea"]) .drive-sync-close::after {
+      clip-path:polygon(10.5% 0, 50% 39.5%, 89.5% 0, 100% 10.5%, 60.5% 50%, 100% 89.5%, 89.5% 100%, 50% 60.5%, 10.5% 100%, 0 89.5%, 39.5% 50%, 0 10.5%);
+    }
+    :root[data-studio] :is(.ce-sub-btn[data-sub-del], .rep-tile .remove-img, .sh-x)::after,
+    :root[data-studio="idea"] .lb-close::after {
+      clip-path:polygon(17% 0, 50% 33%, 83% 0, 100% 17%, 67% 50%, 100% 83%, 83% 100%, 50% 67%, 17% 100%, 0 83%, 33% 50%, 0 17%);
+    }
+    /* The zoom dialog uses a larger, lighter cross. */
+    :root[data-studio] .cz-close::after {
+      width:.725em; height:.725em;
+      clip-path:polygon(9% 0, 50% 41%, 91% 0, 100% 9%, 59% 50%, 100% 91%, 91% 100%, 50% 59%, 9% 100%, 0 91%, 41% 50%, 0 9%);
+    }
+    :root[data-studio] :is(.back, .lb-nav, .cz-nav, .img-nav)::after {
+      width:.245em; height:.345em;
+      clip-path:polygon(60% 0, 100% 0, 40% 50%, 100% 100%, 60% 100%, 0 50%);
+    }
+    :root[data-studio="idea"] .lb-nav::after { height:.445em; }
+    :root[data-studio] .back::after { width:.218em; height:.332em; }
+    :root:is([data-studio="lab"], [data-studio="lens"], [data-studio="lora-tips"]) .back::after {
+      width:.69em; height:.35em;
+      clip-path:polygon(0 50%, 24% 0, 35% 0, 15% 39.5%, 100% 39.5%, 100% 60.5%, 15% 60.5%, 35% 100%, 24% 100%);
+    }
+    :root[data-studio] :is(#jump-top, #jump-bottom)::after,
+    :root:is([data-studio="gallery"], [data-studio="archive"]) #detail-toggle::after {
+      width:.8em; height:.74em;
+      clip-path:polygon(50% 0, 100% 100%, 0 100%);
+    }
+    :root[data-studio] :is(.lb-nav.next, .lb-nav.lb-next, .cz-nav.next, .img-nav.next)::after { transform:scaleX(-1); }
+    :root[data-studio] #jump-bottom::after,
+    :root:is([data-studio="gallery"], [data-studio="archive"]) .detail-panel.collapsed #detail-toggle::after { transform:scaleY(-1); }
+  }
+}
